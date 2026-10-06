@@ -1,0 +1,220 @@
+/* Pure final-stage Mihomo policy. No filesystem, network, client paths or credentials. */
+function applyOverlay(input, options, ruleData) {
+  "use strict";
+  const copy = value => JSON.parse(JSON.stringify(value));
+  const fail = message => { throw new Error("CLASH_POLICY: " + message); };
+  const token = (value, label) => {
+    if (typeof value !== "string" || !value || /[,\r\n#]/.test(value)) fail("invalid " + label);
+    return value;
+  };
+  const config = copy(input);
+  const opts = copy(options || {});
+  if (!["split", "static-chain"].includes(opts.stage)) fail("stage must be split or static-chain");
+  if (!ruleData || ruleData.schema_version !== 1) fail("rules schema_version must be 1");
+  for (const field of ["domestic_domains", "overseas_exceptions", "cncidr"])
+    if (!Array.isArray(ruleData[field]) || (field !== "overseas_exceptions" && !ruleData[field].length)) fail("missing rule payload: " + field);
+  for (const value of [...ruleData.domestic_domains, ...ruleData.overseas_exceptions])
+    if (typeof value !== "string" || !/^(\+\.)?[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/.test(value)) fail("invalid domain payload");
+  for (const value of ruleData.cncidr)
+    if (typeof value !== "string" || !/^[a-fA-F0-9:.]+\/\d+$/.test(value)) fail("invalid IP payload");
+
+  const old = config["x-clash-static-isp"];
+  if (old && old.schema_version !== 1) fail("unsupported prior overlay metadata");
+  const upstream = token(opts.group_names?.upstream || "UPSTREAM-FAIL-CLOSED", "upstream group");
+  const terminal = opts.stage === "static-chain"
+    ? token(opts.group_names?.exit || "STATIC-EXIT-FAIL-CLOSED", "exit group") : upstream;
+  const staticName = opts.stage === "static-chain" ? token(opts.static_proxy?.name || "STATIC-ISP", "static proxy name") : null;
+  if (opts.stage === "static-chain" && new Set([upstream, terminal, staticName]).size !== 3) fail("generated names collide");
+  const builtins = new Set(["DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE", "PASS", "GLOBAL"]);
+  const nonProxy = new Set(["direct", "reject", "reject-drop", "compatible", "dns", "pass"]);
+  for (const name of [upstream, terminal, staticName].filter(Boolean)) if (builtins.has(name)) fail("generated name is reserved");
+  const originalProxies = (config.proxies || []).filter(p => !(old?.static_proxy_name && p.name === old.static_proxy_name));
+  const proxyByName = new Map();
+  for (const proxy of originalProxies) {
+    if (!proxy.name || proxyByName.has(proxy.name)) fail("missing or duplicate original node name");
+    proxyByName.set(proxy.name, proxy);
+  }
+  const realNodes = originalProxies.filter(p => !builtins.has(p.name) && !nonProxy.has(String(p.type || "").toLowerCase()));
+  const names = realNodes.map(p => p.name);
+  const ownedGroups = new Set(old?.owned_groups || []);
+  const sourceGroups = new Map((config["proxy-groups"] || []).filter(g => !ownedGroups.has(g.name)).map(g => [g.name, g]));
+  for (const name of [upstream, terminal, staticName].filter(Boolean))
+    if (proxyByName.has(name) || sourceGroups.has(name)) fail("generated name collides with existing definition: " + name);
+
+  const providers = copy(config["proxy-providers"] || {});
+  const providerNames = Object.keys(providers);
+  const providerNodes = opts.provider_nodes || {};
+  const providerNodeNames = new Set();
+  const bootstrappedProviderNodes = new Set();
+  let providerHasBootstrap = false;
+  for (const [name, provider] of Object.entries(providers)) {
+    if (provider.override?.["dialer-proxy"]) fail("unsupported provider dialer dependency: " + name);
+    const snapshot = provider.type === "inline" ? (provider.payload || []).filter(p => !nonProxy.has(String(p.type || "").toLowerCase())).map(p => p.name) : (providerNodes[name] || []);
+    if (!Array.isArray(snapshot)) fail("provider_nodes must map names to arrays");
+    for (const node of snapshot) if (typeof node === "string" && !builtins.has(node)) providerNodeNames.add(node);
+    if ((provider.type === "inline" && snapshot.length) || opts.provider_bootstrap?.[name]?.cached === true) {
+      providerHasBootstrap = true;
+      for (const node of snapshot) bootstrappedProviderNodes.add(node);
+    }
+    if (provider.type === "inline" && (provider.payload || []).some(p => p["dialer-proxy"])) fail("unsupported inline-provider dialer dependency: " + name);
+    if (provider.type === "http") provider.proxy = terminal;
+    provider["health-check"] = {...(provider["health-check"] || {}), enable: false};
+    provider["exclude-type"] = [provider["exclude-type"], "direct|reject|reject-drop|compatible|dns|pass"].filter(Boolean).join("|").split("|").filter((x,i,a) => a.indexOf(x) === i).join("|");
+  }
+  const preferred = typeof opts.preferred_node === "string" ? opts.preferred_node : null;
+  const validPreferred = preferred && (names.includes(preferred) || providerNodeNames.has(preferred));
+  if (providerNames.length && !names.length && !providerHasBootstrap) fail("BOOTSTRAP_BLOCKED: provider-only chain needs an inline provider or verified readable cache");
+  if (validPreferred && !names.includes(preferred) && !bootstrappedProviderNodes.has(preferred))
+    fail("BOOTSTRAP_BLOCKED: selected provider node has no verified bootstrap cache");
+  if (providerNodeNames.has(staticName) || providerNodeNames.has(upstream) || providerNodeNames.has(terminal)) fail("provider snapshot collides with generated names");
+
+  // Keep only reachable dependency groups. Unknown or fail-open dependency graphs stop rendering.
+  const visiting = new Set(), visited = new Set(), neededGroups = new Map();
+  const visit = name => {
+    if (name === "REJECT" || name === "REJECT-DROP") return;
+    if (builtins.has(name)) fail("unsafe original dialer dependency: " + name);
+    if (visiting.has(name)) fail("cycle in original dialer dependencies");
+    if (visited.has(name)) return;
+    visiting.add(name);
+    if (proxyByName.has(name)) {
+      const proxy = proxyByName.get(name);
+      if (nonProxy.has(String(proxy.type || "").toLowerCase())) fail("non-proxy dialer dependency");
+      if (proxy["dialer-proxy"]) visit(proxy["dialer-proxy"]);
+    } else if (sourceGroups.has(name)) {
+      const group = copy(sourceGroups.get(name));
+      if (group.type !== "select" || group["include-all"] || group["include-all-proxies"] || group["include-all-providers"])
+        fail("unsupported dynamic or automatic dialer group: " + name);
+      if (group["empty-fallback"] && !["REJECT", "REJECT-DROP"].includes(group["empty-fallback"])) fail("unsafe dependency group empty fallback");
+      for (const child of group.proxies || []) visit(child);
+      for (const provider of group.use || []) if (!providers[provider]) fail("missing dependency provider");
+      group["empty-fallback"] = "REJECT"; group.interval = 0; group.lazy = true;
+      neededGroups.set(name, group);
+    } else if (!providerNodeNames.has(name)) fail("unresolved original dialer dependency: " + name);
+    visiting.delete(name); visited.add(name);
+  };
+  for (const name of names) visit(name);
+
+  const choices = validPreferred && names.includes(preferred) ? [preferred, ...names.filter(n => n !== preferred)] : ["REJECT", ...names];
+  const upstreamGroup = {name: upstream, type: "select", proxies: choices, "empty-fallback": "REJECT",
+    "default-selected": validPreferred ? preferred : "REJECT", interval: 0, lazy: true};
+  if (providerNames.length) upstreamGroup.use = providerNames;
+  const caps = opts.verified_capabilities || {};
+  const udp = caps.udp === true, literal6 = caps.literal_ipv6 === true;
+  config.proxies = originalProxies;
+  config["proxy-groups"] = [upstreamGroup, ...neededGroups.values()];
+  if (opts.stage === "static-chain") {
+    const endpoint = copy(opts.static_proxy || {});
+    if (!["socks5", "http"].includes(endpoint.type) || typeof endpoint.server !== "string" || !endpoint.server ||
+        !Number.isInteger(endpoint.port) || endpoint.port < 1 || endpoint.port > 65535) fail("static_proxy needs supported type, server and port");
+    if (endpoint["dialer-proxy"] && endpoint["dialer-proxy"] !== upstream) fail("static proxy has conflicting dialer-proxy");
+    if (udp && endpoint.type === "http") fail("HTTP CONNECT cannot enable UDP");
+    endpoint.name = staticName; endpoint["dialer-proxy"] = upstream; endpoint.udp = udp;
+    config.proxies.push(endpoint);
+    config["proxy-groups"].push({name: terminal, type: "select", proxies: [staticName],
+      "default-selected": staticName, "empty-fallback": "REJECT", "disable-udp": !udp, interval: 0, lazy: true});
+  }
+  if (providerNames.length) config["proxy-providers"] = providers;
+
+  const rp = "clash-static-isp-";
+  const ids = {private: rp + "private", lan: rp + "lan", domestic: rp + "domestic", exceptions: rp + "exceptions", cncidr: rp + "cncidr"};
+  const privateDomains = ["+.lan", "+.local", "+.localhost", "+.localdomain", "+.home.arpa"];
+  const privateCIDRs = ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.168.0.0/16", "224.0.0.0/4", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"];
+  const approvedProviders = copy(opts.approved_lan_providers || {});
+  for (const [name, provider] of Object.entries(approvedProviders)) {
+    if (Object.values(ids).includes(name)) fail("approved LAN provider name collides with generated provider");
+    if (provider.type === "http") provider.proxy = terminal;
+  }
+  config["rule-providers"] = {...approvedProviders,
+    [ids.private]: {type: "inline", behavior: "domain", payload: privateDomains},
+    [ids.lan]: {type: "inline", behavior: "ipcidr", payload: privateCIDRs},
+    [ids.domestic]: {type: "inline", behavior: "domain", payload: copy(ruleData.domestic_domains)},
+    [ids.exceptions]: {type: "inline", behavior: "domain", payload: [...new Set(["+.claude.ai", ...ruleData.overseas_exceptions])]},
+    [ids.cncidr]: {type: "inline", behavior: "ipcidr", payload: copy(ruleData.cncidr)}};
+  const approvedRules = opts.approved_lan_rules || [];
+  if (!Array.isArray(approvedRules)) fail("approved_lan_rules must be an array");
+  for (const rule of approvedRules) {
+    if (typeof rule !== "string" || /[\r\n]/.test(rule) || !/^((DOMAIN|DOMAIN-SUFFIX|IP-CIDR|IP-CIDR6|RULE-SET),[^,]+,DIRECT(,no-resolve)?|GEOIP,(lan|private),DIRECT,no-resolve)$/.test(rule))
+      fail("approved LAN rules must be explicit DIRECT domain, private GEOIP, IP or provider rules");
+    if (rule.startsWith("RULE-SET,") && !config["rule-providers"][rule.split(",")[1]]) fail("approved LAN provider is missing");
+    if (/^IP-CIDR6?,/.test(rule) && !rule.endsWith(",no-resolve")) fail("approved LAN IP rules must include no-resolve");
+  }
+  const flow = ["RULE-SET," + ids.private + ",DIRECT", "RULE-SET," + ids.lan + ",DIRECT,no-resolve", ...approvedRules];
+  const domainOverseas = ["DOMAIN-SUFFIX,claude.ai", "RULE-SET," + ids.exceptions];
+  const unknownNetwork = "NOT,((OR,((NETWORK,tcp),(NETWORK,udp))))";
+  for (const match of domainOverseas) {
+    flow.push("AND,((" + unknownNetwork + "),(" + match + ")),REJECT");
+    if (!udp) flow.push("AND,((NETWORK,udp),(" + match + ")),REJECT");
+    flow.push(match + "," + terminal);
+    // A later manual node switch can remove UDP support: never let a skipped
+    // overseas rule fall through to a domestic parent domain or a CN IP rule.
+    if (udp) flow.push("AND,((NETWORK,udp),(" + match + ")),REJECT");
+  }
+  flow.push("RULE-SET," + ids.domestic + ",DIRECT");
+  flow.push("AND,((" + unknownNetwork + "),(DOMAIN-REGEX,.)),REJECT");
+  if (!udp) flow.push("AND,((NETWORK,udp),(DOMAIN-REGEX,.)),REJECT");
+  flow.push("DOMAIN-REGEX,.," + terminal);
+  if (udp) flow.push("AND,((NETWORK,udp),(DOMAIN-REGEX,.)),REJECT");
+  flow.push("RULE-SET," + ids.cncidr + ",DIRECT,no-resolve");
+  if (!literal6) flow.push("IP-CIDR6,::/0,REJECT,no-resolve");
+  if (udp) flow.push("NETWORK,udp," + terminal);
+  flow.push("NETWORK,udp,REJECT");
+  // Unsupported networks cannot reach an implicit builtin/default route.
+  flow.push(udp ? "NOT,((OR,((NETWORK,tcp),(NETWORK,udp)))),REJECT" : "NOT,((NETWORK,tcp)),REJECT");
+  flow.push("MATCH," + terminal);
+  config.rules = flow;
+
+  const routeDNS = (values, target, encryptedOnly = false) => {
+    if (!Array.isArray(values) || !values.length) fail("DNS resolver list is empty");
+    return values.map(value => {
+      if (typeof value !== "string" || /[\r\n]/.test(value)) fail("invalid DNS resolver");
+      if (encryptedOnly && !/^(https|tls):\/\//.test(value)) fail("overseas DNS must use TCP encrypted resolvers");
+      const [base, fragment = ""] = value.split("#");
+      const parameters = fragment.split("&").filter(p => p.includes("=") && !/^h3=/.test(p));
+      return base + "#" + target + (parameters.length ? "&" + parameters.join("&") : "");
+    });
+  };
+  const dnsOptions = opts.dns || {};
+  const domesticDNS = routeDNS(dnsOptions.domestic || ["https://223.5.5.5/dns-query", "https://doh.pub/dns-query"], "DIRECT");
+  const overseasDNS = routeDNS(dnsOptions.overseas || ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"], terminal, true);
+  const nodeDNS = routeDNS(dnsOptions.proxy_bootstrap || ["https://223.5.5.5/dns-query", "https://doh.pub/dns-query"], "DIRECT");
+  const nodePolicy = {};
+  for (const [key, value] of Object.entries(opts.approved_node_dns_policy || {})) {
+    const keys = key.startsWith("geosite:") || key.startsWith("rule-set:") ? [key] : key.split(",");
+    for (const name of keys) nodePolicy[name.trim()] = routeDNS(Array.isArray(value) ? value : [value], "DIRECT");
+  }
+  const policy = {};
+  const exceptional = ["+.claude.ai", ...ruleData.overseas_exceptions];
+  const exceptionCovers = value => exceptional.some(exception => exception.startsWith("+.")
+    ? value.replace(/^\+\./, "") === exception.slice(2) || value.replace(/^\+\./, "").endsWith("." + exception.slice(2))
+    : value === exception);
+  for (const domain of ruleData.domestic_domains) if (!exceptionCovers(domain)) policy[domain] = domesticDNS;
+  for (const domain of [...ruleData.overseas_exceptions, "+.claude.ai"]) policy[domain] = overseasDNS;
+  for (const domain of privateDomains) policy[domain] = domesticDNS;
+  for (const rule of approvedRules) {
+    const [kind, value] = rule.split(",");
+    if (kind === "DOMAIN") policy[value] = domesticDNS;
+    if (kind === "DOMAIN-SUFFIX") policy["+." + value] = domesticDNS;
+  }
+  for (const [key, value] of Object.entries(opts.approved_lan_dns_policy || {})) {
+    if (!/^(\+\.)?[a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*$/.test(key)) fail("approved LAN DNS keys must be explicit domain patterns");
+    policy[key] = routeDNS(Array.isArray(value) ? value : [value], "DIRECT");
+  }
+  config.dns = {enable: true, listen: dnsOptions.listen || "127.0.0.1:1053", ipv6: true,
+    "prefer-h3": false, "respect-rules": true, "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
+    "fake-ip-range6": "2001:2::0/64", "fake-ip-filter-mode": "blacklist", "fake-ip-filter": privateDomains,
+    "use-hosts": true, "use-system-hosts": false, "default-nameserver": dnsOptions.bootstrap_ips || ["223.5.5.5", "119.29.29.29"],
+    "proxy-server-nameserver": nodeDNS, "proxy-server-nameserver-policy": nodePolicy,
+    "direct-nameserver": domesticDNS, "direct-nameserver-follow-policy": true, "nameserver-policy": policy, nameserver: overseasDNS};
+  config.mode = "rule";
+  config.profile = {...(config.profile || {}), "store-selected": true, "store-fake-ip": true};
+  config["x-clash-static-isp"] = {schema_version: 1, stage: opts.stage, upstream_group: upstream,
+    exit_group: terminal, static_proxy_name: staticName, preferred_node: validPreferred ? preferred : null,
+    owned_groups: [...new Set([upstream, terminal])], rule_providers: ids,
+    approved_lan_rules: copy(approvedRules),
+    approved_lan_dns_keys: Object.keys(opts.approved_lan_dns_policy || {}),
+    verified_capabilities: {udp, literal_ipv6: literal6}};
+  return config;
+}
+
+if (typeof module === "object" && module.exports) module.exports = {applyOverlay};

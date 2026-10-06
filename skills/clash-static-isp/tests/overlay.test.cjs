@@ -1,0 +1,222 @@
+'use strict';
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {applyOverlay} = require('../assets/overlay.js');
+const {render, runPrior, finalScript} = require('../scripts/render.cjs');
+
+const RULES = {schema_version: 1, domestic_domains: ['+.cn', '+.domestic.test', 'claude.ai'],
+  overseas_exceptions: ['scholar.google.cn'], cncidr: ['203.0.113.0/24', '2001:db8:1234::/48']};
+const node = name => ({name, type: 'ss', server: name.toLowerCase() + '.example.invalid', port: 443,
+  cipher: 'aes-128-gcm', password: 'SYNTHETIC_TEST_VALUE', udp: true});
+const source = () => ({proxies: [node('A'), node('Unknown')],
+  'proxy-groups': [{name: 'old-auto', type: 'url-test', proxies: ['A', 'DIRECT'], interval: 5}],
+  rules: ['MATCH,DIRECT'], dns: {nameserver: ['https://remote.example.invalid/query'],
+    'nameserver-policy': {'+.all.example': ['https://remote.example.invalid/query']}}});
+const options = extra => ({stage: 'static-chain', preferred_node: 'A',
+  static_proxy: {type: 'socks5', server: 'static.example.invalid', port: 443,
+                 username: 'SYNTHETIC_USER', password: 'SYNTHETIC_TEST_VALUE'}, ...extra});
+
+function splitTop(value) {
+  const values = []; let level = 0, start = 0;
+  for (let i = 0; i < value.length; i++) {
+    if (value[i] === '(') level++;
+    else if (value[i] === ')') level--;
+    else if (value[i] === ',' && level === 0) { values.push(value.slice(start, i)); start = i + 1; }
+  }
+  values.push(value.slice(start)); return values;
+}
+function ipParts(address) {
+  if (!address.includes(':')) return {bits: 32, value: address.split('.').reduce((a, n) => (a << 8n) + BigInt(n), 0n)};
+  const [left, right = ''] = address.split('::');
+  const l = left ? left.split(':') : [], r = right ? right.split(':') : [];
+  const full = address.includes('::') ? [...l, ...Array(8 - l.length - r.length).fill('0'), ...r] : l;
+  return {bits: 128, value: full.reduce((a, n) => (a << 16n) + BigInt('0x' + n), 0n)};
+}
+function inCIDR(address, cidr) {
+  if (!address) return false;
+  const [base, mask] = cidr.split('/'), ip = ipParts(address), network = ipParts(base);
+  if (ip.bits !== network.bits) return false;
+  const shift = BigInt(ip.bits - Number(mask)); return (ip.value >> shift) === (network.value >> shift);
+}
+function domainMatch(host, pattern) {
+  return pattern.startsWith('+.') ? host === pattern.slice(2) || host.endsWith('.' + pattern.slice(2)) : host === pattern;
+}
+function match(parts, packet, config) {
+  const [kind, value] = parts;
+  if (kind === 'AND' || kind === 'OR' || kind === 'NOT') {
+    const operands = splitTop(value.slice(1, -1)).map(term => match(splitTop(term.slice(1, -1)), packet, config));
+    return kind === 'AND' ? operands.every(Boolean) : kind === 'OR' ? operands.some(Boolean) : !operands[0];
+  }
+  if (kind === 'MATCH') return true;
+  if (kind === 'NETWORK') return packet.network === value;
+  if (kind === 'DOMAIN') return packet.host === value;
+  if (kind === 'DOMAIN-SUFFIX') return domainMatch(packet.host || '', '+.' + value);
+  if (kind === 'DOMAIN-REGEX') return !!packet.host && new RegExp(value).test(packet.host);
+  if (kind === 'IP-CIDR' || kind === 'IP-CIDR6') return inCIDR(packet.ip, value);
+  if (kind === 'RULE-SET') {
+    const provider = config['rule-providers'][value];
+    return provider.payload.some(item => provider.behavior === 'domain' ? domainMatch(packet.host || '', item) : inCIDR(packet.ip, item));
+  }
+  throw new Error('Test evaluator does not support rule type: ' + kind);
+}
+function route(config, packet, terminalSupportsUDP = true) {
+  for (const text of config.rules) {
+    const parts = splitTop(text), target = parts[parts.length - 1] === 'no-resolve' ? parts[parts.length - 2] : parts[parts.length - 1];
+    if (!match(parts, packet, config)) continue;
+    // Documented Mihomo behavior: unsupported UDP proxies skip the rule.
+    if (packet.network === 'udp' && !terminalSupportsUDP && !['DIRECT', 'REJECT'].includes(target)) continue;
+    return target;
+  }
+  return 'UNEXPECTED-IMPLICIT-DEFAULT';
+}
+
+test('preserves every original node and never schedules old health checks', () => {
+  const input = source(), original = structuredClone(input);
+  const output = applyOverlay(input, options(), RULES);
+  assert.deepEqual(input, original);
+  assert.deepEqual(output.proxies.slice(0, -1), original.proxies);
+  assert.deepEqual(output['proxy-groups'].map(g => g.type), ['select', 'select']);
+  assert.equal(output['proxy-groups'][0].proxies.includes('DIRECT'), false);
+  assert.deepEqual(output['proxy-groups'][0].proxies, ['A', 'Unknown']);
+  assert.equal(output.proxies.at(-1)['dialer-proxy'], 'UPSTREAM-FAIL-CLOSED');
+});
+
+test('independent subscriptions keep their own selected nodes, missing preferred rejects', () => {
+  for (const selected of ['One', 'Another']) {
+    const output = applyOverlay({proxies: [node(selected), node('Other')]}, options({preferred_node: selected}), RULES);
+    assert.equal(output['proxy-groups'][0]['default-selected'], selected);
+  }
+  const output = applyOverlay(source(), options({preferred_node: 'gone'}), RULES);
+  assert.deepEqual(output['proxy-groups'][0].proxies, ['REJECT', 'A', 'Unknown']);
+  assert.equal(output['proxy-groups'][0]['default-selected'], 'REJECT');
+  assert.equal(output['x-clash-static-isp'].preferred_node, null);
+});
+
+test('foreign domains cannot be reclassified by a CN destination address', () => {
+  const config = applyOverlay(source(), options(), RULES);
+  assert.equal(route(config, {network: 'tcp', host: 'foreign.test', ip: '203.0.113.8'}), 'STATIC-EXIT-FAIL-CLOSED');
+  assert.equal(route(config, {network: 'tcp', host: 'scholar.google.cn', ip: '203.0.113.8'}), 'STATIC-EXIT-FAIL-CLOSED');
+  assert.equal(route(config, {network: 'tcp', host: 'claude.ai', ip: '203.0.113.8'}), 'STATIC-EXIT-FAIL-CLOSED');
+  assert.equal(route(config, {network: 'tcp', host: 'site.cn', ip: '192.0.2.9'}), 'DIRECT');
+  assert.equal(route(config, {network: 'tcp', ip: '203.0.113.8'}), 'DIRECT');
+});
+
+test('UDP rejects overseas domains and IPs while domestic UDP is direct', () => {
+  const config = applyOverlay(source(), options(), RULES);
+  for (const host of ['claude.ai', 'scholar.google.cn', 'foreign.test'])
+    assert.equal(route(config, {network: 'udp', host, ip: '203.0.113.8'}, false), 'REJECT');
+  assert.equal(route(config, {network: 'udp', ip: '192.0.2.9'}, false), 'REJECT');
+  assert.equal(route(config, {network: 'udp', ip: '203.0.113.8'}, false), 'DIRECT');
+  assert.equal(route(config, {network: 'udp', host: 'site.cn', ip: '192.0.2.9'}, false), 'DIRECT');
+});
+
+test('verified UDP still fails closed if a manually selected node lacks UDP', () => {
+  for (const stage of ['split', 'static-chain']) {
+    const config = applyOverlay(source(), options({stage, verified_capabilities: {udp: true}}), RULES);
+    for (const host of ['claude.ai', 'scholar.google.cn', 'foreign.test'])
+      assert.equal(route(config, {network: 'udp', host, ip: '203.0.113.8'}, false), 'REJECT');
+    assert.equal(route(config, {network: 'udp', ip: '192.0.2.9'}, false), 'REJECT');
+    assert.equal(route(config, {network: 'udp', ip: '192.0.2.9'}), config['x-clash-static-isp'].exit_group);
+  }
+});
+
+test('foreign literal IPv6 defaults to reject and requires verified capability', () => {
+  const config = applyOverlay(source(), options(), RULES);
+  assert.equal(route(config, {network: 'tcp', ip: '2001:db8:9999::1'}), 'REJECT');
+  assert.equal(route(config, {network: 'tcp', ip: '2001:db8:1234::1'}), 'DIRECT');
+  const verified = applyOverlay(source(), options({verified_capabilities: {literal_ipv6: true}}), RULES);
+  assert.equal(route(verified, {network: 'tcp', ip: '2001:db8:9999::1'}), 'STATIC-EXIT-FAIL-CLOSED');
+});
+
+test('unsupported non-TCP networks cannot fall through a foreign domain to CN IP', () => {
+  const config = applyOverlay(source(), options(), RULES);
+  for (const host of ['claude.ai', 'scholar.google.cn', 'foreign.test'])
+    assert.equal(route(config, {network: 'icmp', host, ip: '203.0.113.8'}), 'REJECT');
+  assert.equal(route(config, {network: 'icmp', ip: '192.0.2.9'}), 'REJECT');
+});
+
+test('overseas and bootstrap DNS are separate; prior broad policy is not copied', () => {
+  const output = applyOverlay(source(), options({approved_node_dns_policy: {
+    'node.example.invalid,node2.example.invalid': ['https://bootstrap.example.invalid/query#old']}}), RULES);
+  assert.ok(output.dns.nameserver.every(x => x.endsWith('#STATIC-EXIT-FAIL-CLOSED')));
+  assert.ok(output.dns['proxy-server-nameserver'].every(x => x.endsWith('#DIRECT')));
+  assert.equal(output.dns['nameserver-policy']['+.all.example'], undefined);
+  assert.equal(output.dns['nameserver-policy']['claude.ai'], undefined);
+  assert.ok(output.dns['nameserver-policy']['+.claude.ai'].every(x => x.endsWith('#STATIC-EXIT-FAIL-CLOSED')));
+  assert.ok(output.dns['nameserver-policy']['scholar.google.cn'].every(x => x.endsWith('#STATIC-EXIT-FAIL-CLOSED')));
+  assert.deepEqual(Object.keys(output.dns['proxy-server-nameserver-policy']), ['node.example.invalid', 'node2.example.invalid']);
+  assert.equal(output.dns.fallback, undefined);
+});
+
+test('provider-only uses reviewed cached candidates and blocks circular cold boot', () => {
+  const input = {'proxy-providers': {pool: {type: 'http', url: 'https://subscriptions.example.invalid/list', path: './pool.yaml'}}};
+  const opts = options({preferred_node: 'P', provider_nodes: {pool: ['P']}, provider_bootstrap: {pool: {cached: true}}});
+  const output = applyOverlay(input, opts, RULES);
+  assert.equal(output['proxy-groups'][0]['default-selected'], 'P');
+  assert.deepEqual(output['proxy-groups'][0].use, ['pool']);
+  assert.equal(output['proxy-providers'].pool.url, input['proxy-providers'].pool.url);
+  assert.equal(output['proxy-providers'].pool.proxy, 'STATIC-EXIT-FAIL-CLOSED');
+  assert.equal(output['proxy-providers'].pool['health-check'].enable, false);
+  assert.throws(() => applyOverlay(input, options({preferred_node: 'P'}), RULES), /BOOTSTRAP_BLOCKED/);
+  assert.throws(() => applyOverlay({...input, proxies: [node('A')]}, options({preferred_node: 'P', provider_nodes: {pool: ['P']}}), RULES), /BOOTSTRAP_BLOCKED/);
+  const inline = {'proxy-providers': {pool: {type: 'inline', payload: [node('P')]}}};
+  assert.equal(applyOverlay(inline, options({preferred_node: 'P'}), RULES)['proxy-groups'][0]['default-selected'], 'P');
+});
+
+test('reachable simple dialer dependencies survive; cycles and dynamic dependencies stop', () => {
+  const input = source(); input.proxies[0]['dialer-proxy'] = 'needed';
+  input['proxy-groups'].push({name: 'needed', type: 'select', proxies: ['Unknown']});
+  const output = applyOverlay(input, options(), RULES);
+  assert.ok(output['proxy-groups'].some(g => g.name === 'needed'));
+  input['proxy-groups'].find(g => g.name === 'needed').proxies = ['A'];
+  assert.throws(() => applyOverlay(input, options(), RULES), /cycle/);
+  input['proxy-groups'].find(g => g.name === 'needed').type = 'url-test';
+  assert.throws(() => applyOverlay(input, options(), RULES), /unsupported dynamic/);
+});
+
+test('approved customer LAN rules/providers remain and missing refs stop', () => {
+  const config = applyOverlay(source(), options({approved_lan_rules: ['RULE-SET,office,DIRECT'],
+    approved_lan_providers: {office: {type: 'inline', behavior: 'domain', payload: ['printer.office.example']}}}), RULES);
+  assert.equal(route(config, {network: 'tcp', host: 'printer.office.example'}), 'DIRECT');
+  assert.throws(() => applyOverlay(source(), options({approved_lan_rules: ['RULE-SET,missing,DIRECT']}), RULES), /missing/);
+  assert.throws(() => applyOverlay(source(), options({approved_lan_rules: ['MATCH,DIRECT']}), RULES), /explicit DIRECT/);
+});
+
+test('approved LAN rules are auditable and use domestic or reviewed custom DNS', () => {
+  const approved = ['DOMAIN,printer.corp.example,DIRECT', 'DOMAIN-SUFFIX,office.example,DIRECT'];
+  const config = applyOverlay(source(), options({approved_lan_rules: approved,
+    approved_lan_dns_policy: {'printer.corp.example': ['10.0.0.53']}}), RULES);
+  assert.deepEqual(config['x-clash-static-isp'].approved_lan_rules, approved);
+  assert.deepEqual(config['x-clash-static-isp'].approved_lan_dns_keys, ['printer.corp.example']);
+  assert.deepEqual(config.dns['nameserver-policy']['printer.corp.example'], ['10.0.0.53#DIRECT']);
+  assert.ok(config.dns['nameserver-policy']['+.office.example'].every(x => x.endsWith('#DIRECT')));
+  assert.notEqual(config['x-clash-static-isp'].approved_lan_rules, approved);
+});
+
+test('applying twice is idempotent, including providers and stage transitions', () => {
+  const opts = options(); const once = applyOverlay(source(), opts, RULES);
+  assert.deepEqual(applyOverlay(once, opts, RULES), once);
+  const split = applyOverlay(once, options({stage: 'split'}), RULES);
+  assert.equal(split.proxies.length, source().proxies.length);
+  assert.equal(split['x-clash-static-isp'].exit_group, 'UPSTREAM-FAIL-CLOSED');
+  const input = {'proxy-providers': {p: {type: 'inline', payload: [node('P')]}}};
+  const opt = options({preferred_node: 'P'}), first = applyOverlay(input, opt, RULES);
+  assert.deepEqual(applyOverlay(first, opt, RULES), first);
+});
+
+test('final wrapper runs old scripts in order, retains helpers and cannot overwrite final policy', () => {
+  const priors = ['function helper(){return 1} function main(c){c.counter=helper();return c}',
+    'function applyOverlay(){throw new Error("must remain local")} function main(c){c.counter++;c.rules=["MATCH,DIRECT"];return c}'];
+  const result = render(source(), options(), RULES, priors, 'synthetic-profile');
+  assert.equal(result.counter, 2);
+  assert.equal(result.rules.at(-1), 'MATCH,STATIC-EXIT-FAIL-CLOSED');
+  const scripted = runPrior(finalScript(options(), RULES, priors), source(), 'synthetic-profile');
+  assert.deepEqual(scripted, result);
+});
+
+test('prior scripts fail explicitly and VM exposes no filesystem/process/network', () => {
+  assert.throws(() => runPrior('function main(c){while(true){} return c}', source(), '', 10), /timed out/);
+  for (const reference of ['process', 'require', 'fetch'])
+    assert.throws(() => render(source(), options(), RULES, [`function main(c){${reference}('x');return c}`]), /Prior script 1 failed/);
+  assert.throws(() => render(source(), options(), RULES, ['function main(){return Promise.resolve({})}']), /Prior script 1 failed/);
+});

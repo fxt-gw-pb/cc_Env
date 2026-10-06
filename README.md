@@ -1,0 +1,42 @@
+# cc_Env
+
+可复用的 Codex Skill：从 Clash 国内／海外分流，到所有订阅的手动节点切换、静态 ISP 链式出口和最终加固。
+
+## 使用
+
+Skill 位于 [`skills/clash-static-isp`](skills/clash-static-isp/SKILL.md)。复制整个文件夹到 `~/.codex/skills/clash-static-isp`，重新载入技能后调用：
+
+```text
+使用 $clash-static-isp，为我的 Clash 全部现有订阅完成分流、静态 ISP 链式代理、检查和恢复准备。
+```
+
+开始时 Skill 会收集**你自己的**静态 ISP 代理协议、主机/IP、端口、用户名和密码，优先用本机隐藏输入。仓库不提供代理服务，不包含真实账号或订阅。
+
+## 覆盖流程
+
+1. 发现实际客户端、生效配置和全部现有订阅，完整备份。
+2. 严格筛选国内域名＋国内 IP 直连，保留 LAN；未知域名走海外。
+3. 保留原始节点，配置可手动切换、断线不回落直连的海外组。
+4. 全订阅接入“原节点 → 静态 ISP”的末端链，逐节点记录连通性。
+5. TUN 接管命令行、海外 DNS 经末端、验证两段断线及恢复。
+6. BrowserLeaks DNS 检查、关闭 Mac 系统代理、清理终端和 Claude 中转残留。
+7. 保存本地验收报告和有哈希保护的恢复入口。
+
+完整历史步骤映射见 [process-history.md](skills/clash-static-isp/references/process-history.md)，执行命令见 [runbook.md](skills/clash-static-isp/references/runbook.md)。
+
+自动文件适配器针对 **macOS + Clash Verge Rev 2.5.5**；使用 Mihomo 1.19.31 验证。其他客户端／版本需要先核对扩展顺序。生成脚本、隔离核心、真实 TUN 测试是不同层的验证；不能以离线通过冒充全部节点已连通。
+
+Python 3.11+ / PyYAML、Node.js 18+。规则数据运行时从原作者仓库下载，以 Git commit 和 SHA256 锁定，不随技能分发。新增订阅或名单更新后重新运行对应阶段。
+
+凭据、生成配置、订阅原文、备份和报告保存在 Git 仓库外的私有目录。此仓库只放通用实现和虚构测试数据。运行时“断线不回落”不等于关闭 Clash/TUN 后的系统防火墙断网开关。
+
+## 验证开发包
+
+```bash
+python3 -m pip install -r skills/clash-static-isp/scripts/requirements.txt
+python3 -m unittest discover -s tests -v
+python3 -m unittest discover -s skills/clash-static-isp/tests -v
+node --test skills/clash-static-isp/tests/overlay.test.cjs
+```
+
+可选：设置 `MIHOMO_TEST_BINARY` 为本机已安装的 Mihomo 路径，启用不访问外网、无真实凭据的临时核心集成测试。
