@@ -38,7 +38,9 @@ provider 不丢弃，健康检查关闭。provider-only 首跳依赖本地已缓
 
 ## DNS
 
-开启 `dns.enable`、fake-ip、respect-rules，海外 DoH/DoT 显式 `#<末端组>`，不设海外解析失败→国内明文 DNS 的 fallback。国内域名的 DNS 可 DIRECT；节点入口域名的必要引导解析放 `proxy-server-nameserver(-policy)`，不能混入普通海外网站的 nameserver-policy。复杂节点域名需要供应商专用DNS时，单独审查和保留，防静态链启动循环。
+开启 `dns.enable`、fake-ip、respect-rules，海外 DoH/DoT 显式 `#<末端组>`，不设海外解析失败→国内明文 DNS 的 fallback。国内域名的 DNS 可 DIRECT；节点入口域名的必要引导解析放 `proxy-server-nameserver(-policy)`，不能混入普通海外网站的 nameserver-policy。复杂节点域名需要供应商专用DNS时，先实测解析与拨号，再保留必要条目，防静态链启动循环。来源是原订阅不等于可用：专用解析器也可能返回不可连接地址。
+
+出现首跳超时或应用频繁重连时，按 [node-dns.md](node-dns.md) 做 DNS 开启的受控对比；证实问题后只覆盖目标节点精确主机条目。渲染器先展开逗号分组键，再应用显式单键，确保精确修复不被分组顺序覆盖。
 
 fake-ip IPv6 域名路径和真实 IPv6 字面地址是两回事。分别测，未经确认的能力不启用。不要因为 SOCKS5 标准支持 UDP 就假定租用端点支持；需要真实 UDP ASSOCIATE 和远端返回包验证。CONNECT/ASSOCIATE 的拒绝或无响应不应触发直连。
 

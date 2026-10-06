@@ -179,9 +179,16 @@ function applyOverlay(input, options, ruleData) {
   const overseasDNS = routeDNS(dnsOptions.overseas || ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"], terminal, true);
   const nodeDNS = routeDNS(dnsOptions.proxy_bootstrap || ["https://223.5.5.5/dns-query", "https://doh.pub/dns-query"], "DIRECT");
   const nodePolicy = {};
-  for (const [key, value] of Object.entries(opts.approved_node_dns_policy || {})) {
-    const keys = key.startsWith("geosite:") || key.startsWith("rule-set:") ? [key] : key.split(",");
-    for (const name of keys) nodePolicy[name.trim()] = routeDNS(Array.isArray(value) ? value : [value], "DIRECT");
+  const approvedNodeEntries = Object.entries(opts.approved_node_dns_policy || {});
+  const isGroupedNodeKey = key => key.includes(",") && !key.startsWith("geosite:") && !key.startsWith("rule-set:");
+  // Expand old grouped entries first. An explicit single-host repair always
+  // wins over the same host in a group, independent of JSON property order.
+  for (const grouped of [true, false]) {
+    for (const [key, value] of approvedNodeEntries) {
+      if (isGroupedNodeKey(key) !== grouped) continue;
+      const keys = grouped ? key.split(",") : [key];
+      for (const name of keys) nodePolicy[name.trim()] = routeDNS(Array.isArray(value) ? value : [value], "DIRECT");
+    }
   }
   const policy = {};
   const exceptional = ["+.claude.ai", ...ruleData.overseas_exceptions];

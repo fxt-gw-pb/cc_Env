@@ -41,6 +41,8 @@ python3 scripts/verify.py isolated-node \
 
 物理接口由当前默认路由查证，不假定是 en0。隔离核心使用全新私有目录、随机本机 mixed-port、私有 Unix socket、TUN 关闭、DNS listener 随机端口、禁止 LAN 监听；绑定已确认的物理接口以避免再次进入现有 TUN。提供者缓存复制到临时目录，原配置和缓存不改。若原节点明确绑定另一个接口，脚本停止，需要先审核这项设置。隔离结果不能替代实际 TUN 验证。
 
+隔离时只关闭 TUN，**不要关闭 DNS** 来取得一个“通过”结果。节点专用 DNS 的策略和实际解析路径必须接受验证；DNS 被关闭后的成功不能证明原策略正常。遇到首跳地址超时、TLS前断开或反复重连，转到 [节点 DNS 诊断](node-dns.md)，保持 DNS、IPv6、首跳与末端一致，只对精确节点主机做对照。
+
 `--asset-base` 是原核心工作目录，供相对 provider cache 路径定位；读取不到需要先完成缓存准备，不能删除 provider 再声称全节点通过。provider-only 节点可以做网络检查，但两段故障注入要求在隔离配置中把待测节点的完整定义安全地物化成普通 proxy；做不到则该项为 `not-tested`。
 
 ## 3. 实际 TUN、出口、DNS

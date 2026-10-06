@@ -24,6 +24,8 @@ Skill 位于 [`skills/clash-static-isp`](skills/clash-static-isp/SKILL.md)。复
 
 完整历史步骤映射见 [process-history.md](skills/clash-static-isp/references/process-history.md)，执行命令见 [runbook.md](skills/clash-static-isp/references/runbook.md)。
 
+已纳入后续重连故障修复：[节点入口 DNS 诊断](skills/clash-static-isp/references/node-dns.md)。用 DNS 始终开启的受控实验区分节点专用解析问题；仅对证实有问题的精确主机覆写，不改变海外 DNS、静态出口或其他订阅。提供 `node_dns.py compare` 隔离诊断脚本和精确覆写优先级回归测试。
+
 自动文件适配器针对 **macOS + Clash Verge Rev 2.5.5**；使用 Mihomo 1.19.31 验证。其他客户端／版本需要先核对扩展顺序。生成脚本、隔离核心、真实 TUN 测试是不同层的验证；不能以离线通过冒充全部节点已连通。
 
 Python 3.11+ / PyYAML、Node.js 18+。规则数据运行时从原作者仓库下载，以 Git commit 和 SHA256 锁定，不随技能分发。新增订阅或名单更新后重新运行对应阶段。

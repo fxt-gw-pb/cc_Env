@@ -148,6 +148,92 @@ test('overseas and bootstrap DNS are separate; prior broad policy is not copied'
   assert.equal(output.dns.fallback, undefined);
 });
 
+test('supplier DNS fields are untrusted and never become approved node bootstrap policy implicitly', () => {
+  const input = source();
+  const untrustedResolver = 'https://unreviewed-supplier.example.invalid/dns-query';
+  input.dns = {
+    enable: false,
+    nameserver: [untrustedResolver],
+    fallback: [untrustedResolver],
+    'default-nameserver': [untrustedResolver],
+    'direct-nameserver': [untrustedResolver],
+    'proxy-server-nameserver': [untrustedResolver],
+    'nameserver-policy': {'+.all.example.invalid': [untrustedResolver]},
+    'proxy-server-nameserver-policy': {'a.example.invalid': [untrustedResolver]},
+    'fallback-filter': {geoip: true},
+  };
+  const original = structuredClone(input);
+  const output = applyOverlay(input, options(), RULES);
+  assert.deepEqual(input, original);
+  assert.equal(output.dns.enable, true, 'a DNS-disabled transport probe is not a DNS repair');
+  assert.deepEqual(output.dns['proxy-server-nameserver-policy'], {});
+  assert.equal(JSON.stringify(output.dns).includes('unreviewed-supplier'), false);
+  assert.equal(output.dns.fallback, undefined);
+  assert.equal(output.dns['fallback-filter'], undefined);
+  assert.ok(output.dns.nameserver.every(value => value.endsWith('#STATIC-EXIT-FAIL-CLOSED')));
+});
+
+test('a reviewed exact node-DNS repair changes only that host and preserves grouped/wildcard policy', () => {
+  const input = source();
+  const targetHost = input.proxies[0].server;
+  const siblingHost = input.proxies[1].server;
+  const supplierResolvers = ['https://reviewed-supplier.example.invalid/dns-query'];
+  const ordinaryResolvers = ['https://ordinary-resolver.example.invalid/dns-query#DIRECT'];
+  const groupedKey = targetHost + ',' + siblingHost;
+  const approved = {[groupedKey]: supplierResolvers, '*.example.invalid': supplierResolvers};
+  const baseline = applyOverlay(input, options({approved_node_dns_policy: approved}), RULES);
+  const repairedOptions = options({approved_node_dns_policy: {...approved, [targetHost]: ordinaryResolvers}});
+  const repaired = applyOverlay(input, repairedOptions, RULES);
+  const expected = structuredClone(baseline);
+  expected.dns['proxy-server-nameserver-policy'][targetHost] = ordinaryResolvers;
+  assert.deepEqual(repaired, expected, 'rules, proxies, groups, static exit and ordinary DNS must stay unchanged');
+  assert.deepEqual(repaired.dns['proxy-server-nameserver-policy'][siblingHost],
+    ['https://reviewed-supplier.example.invalid/dns-query#DIRECT']);
+  assert.deepEqual(repaired.dns['proxy-server-nameserver-policy']['*.example.invalid'],
+    ['https://reviewed-supplier.example.invalid/dns-query#DIRECT']);
+  assert.equal(repaired.dns.enable, true);
+  assert.equal(repaired.dns['nameserver-policy'][targetHost], undefined,
+    'the repair must not turn ordinary website DNS into a direct exception');
+  assert.deepEqual(applyOverlay(repaired, repairedOptions, RULES), repaired);
+});
+
+test('explicit exact node-DNS repairs win over grouped keys regardless of JSON property order', () => {
+  const input = source();
+  const targetHost = input.proxies[0].server;
+  const siblingHost = input.proxies[1].server;
+  const groupedKey = targetHost + ',' + siblingHost;
+  const supplier = ['https://reviewed-supplier.example.invalid/dns-query'];
+  const ordinary = ['https://ordinary-resolver.example.invalid/dns-query#DIRECT'];
+  const exactLast = {[groupedKey]: supplier, '*.example.invalid': supplier, [targetHost]: ordinary};
+  const exactFirst = {[targetHost]: ordinary, '*.example.invalid': supplier, [groupedKey]: supplier};
+  const first = applyOverlay(input, options({approved_node_dns_policy: exactFirst}), RULES);
+  const last = applyOverlay(input, options({approved_node_dns_policy: exactLast}), RULES);
+  assert.deepEqual(first.dns['proxy-server-nameserver-policy'][targetHost], ordinary);
+  assert.deepEqual(first, last);
+});
+
+test('repairing one subscription node DNS does not widen DNS policy in another subscription', () => {
+  const one = source(), two = source();
+  two.proxies[0].name = 'SecondSubscriptionNode';
+  two.proxies[0].server = 'second.example.invalid';
+  const supplier = ['https://reviewed-supplier.example.invalid/dns-query'];
+  const sharedApproval = {'*.example.invalid': supplier};
+  const firstOptions = options({approved_node_dns_policy: sharedApproval});
+  const secondOptions = options({preferred_node: 'SecondSubscriptionNode', approved_node_dns_policy: sharedApproval});
+  const secondBefore = applyOverlay(two, secondOptions, RULES);
+  const firstRepaired = applyOverlay(one, {...firstOptions, approved_node_dns_policy: {
+    ...sharedApproval, [one.proxies[0].server]: ['https://ordinary-resolver.example.invalid/dns-query#DIRECT']}}, RULES);
+  const secondAfter = applyOverlay(two, secondOptions, RULES);
+  assert.deepEqual(secondAfter, secondBefore);
+  assert.deepEqual(sharedApproval, {'*.example.invalid': supplier});
+  assert.equal(secondAfter.dns['proxy-server-nameserver-policy'][one.proxies[0].server], undefined);
+  assert.equal(firstRepaired.dns['proxy-server-nameserver-policy'][two.proxies[0].server], undefined);
+  assert.deepEqual(firstRepaired.dns.nameserver, secondAfter.dns.nameserver);
+  assert.deepEqual(firstRepaired.proxies.slice(0, -1), one.proxies);
+  assert.equal(firstRepaired.dns.enable, true);
+  assert.equal(secondAfter.dns.enable, true);
+});
+
 test('provider-only uses reviewed cached candidates and blocks circular cold boot', () => {
   const input = {'proxy-providers': {pool: {type: 'http', url: 'https://subscriptions.example.invalid/list', path: './pool.yaml'}}};
   const opts = options({preferred_node: 'P', provider_nodes: {pool: ['P']}, provider_bootstrap: {pool: {cached: true}}});

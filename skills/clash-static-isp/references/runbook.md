@@ -65,7 +65,7 @@ python3 "$SKILL_DIR/scripts/rules.py" fetch --cache "$RUN_DIR/rule-cache" --lock
 }
 ```
 
-`reviewed:true` 表示执行者已经检查该订阅的原LAN规则、选择、provider和DNS，不是跳过检查的按钮。每个remote/local UID恰好一项。不得因示例数组为空就丢弃原有LAN规则；明确保留到 `approved_lan_rules`／其对应provider。专用节点DNS仅放审核后的 `approved_node_dns_policy`。provider快照须读取本地provider缓存并核对，不能凭空填 `cached:true`。
+`reviewed:true` 表示执行者已经检查该订阅的原LAN规则、选择、provider和DNS，不是跳过检查的按钮。每个remote/local UID恰好一项。不得因示例数组为空就丢弃原有LAN规则；明确保留到 `approved_lan_rules`／其对应provider。专用节点DNS仅放审核后的 `approved_node_dns_policy`；审核包含 DNS 开启时的解析与实际连接，不能只检查原订阅里是否存在。若发生重连／首跳超时，运行 [node-dns.md](node-dns.md) 的原策略→精确替代→原策略复测，再将有证据的精确条目写回本地 plan。provider快照须读取本地provider缓存并核对，不能凭空填 `cached:true`。
 
 无唯一已有选择时询问用户；确实未知可设 `preferred_node:null`，此时海外拒绝，不能标网络验收完成。已配置的上游组优先使用其运行选择，不能仅根据GLOBAL的旧值猜测。原始节点含未知类型也保留，核心不支持时明确停止适配该项。
 
@@ -154,6 +154,7 @@ python3 "$SKILL_DIR/scripts/hardening.py" restore --backup "$RUN_DIR/before-term
 | 全部当前订阅配置覆盖 | 原清单UID数=已配置UID数，原节点定义/订阅URL保持，provider覆盖 |
 | 每个节点网络结果 | 首跳名、订阅、静态出口观察、状态/失败原因；不通不删 |
 | 规则与DNS | 每订阅真实运行的末端MATCH、DIRECT边界、DNS绑定、无不安全回落 |
+| 节点入口DNS | DNS开启时的节点解析与拨号，专用策略审核；有修复时给出受控比较、精确范围及持久生效证据 |
 | 国内域名和IP | 成功响应+对应DIRECT规则日志 |
 | Claude和终端出口 | TUN类型/路由+独立trace实际IP，代理环境变量已禁用 |
 | IPv6/UDP | 支持则真实端到端验证，不支持则海外REJECT、国内保留 |
