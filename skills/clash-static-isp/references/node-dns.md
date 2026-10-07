@@ -12,6 +12,8 @@
 
 不同 DNS 回答不同 IP 本身并不证明污染；CDN、地域和负载均衡都可能如此。结合**实际节点入口域名、A/AAAA 回答、拨号地址、连接结果**判定，不按 IP 所在国家或云厂商品牌直接下结论。Mihomo 普通 `/dns/query` 的回答也不能不加验证就当作节点专用解析器的回答。
 
+检查配置前提：`proxy-server-nameserver-policy` 仅在 `proxy-server-nameserver` 非空时生效；`respect-rules` 也需要独立节点解析，避免解析代理所依赖的循环。官方不建议将 `respect-rules` 与 `prefer-h3` 叠加，不能把启用 HTTP/3 当作通用提速修复。依据 [Mihomo DNS 文档](https://wiki.metacubex.one/en/config/dns/)。已有 HTTP/API 错误时先按 [Claude 错误分诊](verification.md) 检查认证、权限、额度或服务过载，不能一律归因于 DNS 或换 IP。
+
 ## DNS 必须一直开启的对比
 
 本次故障的关键教训：把隔离核心的 `dns.enable` 设为 `false` 会改变实际解析路径，不能拿其成功结果证明原 `proxy-server-nameserver-policy` 正常。Mihomo v1.19.31 的 `updateDNS` 在此分支清空普通、节点及 DIRECT 解析器。见 [对应源码](https://github.com/MetaCubeX/mihomo/blob/v1.19.31/hub/executor/executor.go#L225-L233)。

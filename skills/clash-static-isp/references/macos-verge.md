@@ -22,7 +22,9 @@
 
 全局 Script **不是最后一层**。本次过程最重要的经验就是不能仅改 `profiles/Script.js` 后就宣布完成：旧的本地脚本会再覆盖规则和 DNS。适配器保存原 script 引用，为每份订阅创建独立的最终 script；用闭包先调用原 main，再应用本 Skill 策略。原脚本文件不改名、不改写，不用正则替换 JavaScript 函数名。重复运行依据私有状态文件解除上一层受管包装，避免叠加。
 
-应用 DNS GUI 覆盖会在最后覆盖脚本。因此需关闭全局及当前各订阅的 GUI DNS 覆盖，并检查 `profile_dns_settings`；应用层设 mode=rule、TUN开、dns-hijack含 UDP/TCP 53。GUI 所有权字段不能靠JS强改。适配器保持原端口/MTU/已有TUN栈，栈不工作时结合本机证据调整，不给所有机器硬套 Mixed/gVisor。
+2.5.5 中，应用 DNS GUI 已填写的字段会在最后覆盖脚本。因此需关闭全局及当前各订阅的 GUI DNS 覆盖，并检查 `profile_dns_settings`；应用层设 mode=rule、TUN开、dns-hijack含 UDP/TCP 53。GUI 所有权字段不能靠JS强改。适配器保持原端口/MTU/已有TUN栈，栈不工作时结合本机证据调整，不给所有机器硬套 Mixed/gVisor。
+
+该版本边界以固定 tag 源码为准：[AuthoritativeFields::enforce](https://github.com/clash-verge-rev/clash-verge-rev/blob/v2.5.5/src-tauri/src/enhance/mod.rs#L332-L356) 及 [DNS 在 Merge/Script 后覆写的测试](https://github.com/clash-verge-rev/clash-verge-rev/blob/v2.5.5/src-tauri/src/enhance/mod.rs#L1442-L1520)。较新的官网扩展说明不能直接替代 2.5.5 的机制；升级后重新核对源码顺序与真实生成配置，不凭网页顺序更改现有末端覆写。
 
 `verge.py stage` 是受支持版本的离线近似，涉及内建修正、GUI派生字段、动态provider时以客户端真实生成结果为准。每个订阅都必须激活并读核心验证；不要只看离线脚本，也不要只看当前一个订阅。激活后显式确认上游选中节点，防历史 `store-selected` 缓存优先于配置默认值。
 

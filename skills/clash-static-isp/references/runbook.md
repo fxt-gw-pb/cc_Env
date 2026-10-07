@@ -18,7 +18,7 @@ python3 -m venv "$RUN_DIR/venv"
 
 ## 1. 提问、发现、备份
 
-一开始说明需本次用户的协议、IP/主机、端口、用户名、密码；建议本机隐藏输入：
+一开始收集协议、IP/主机、端口及账号信息；密码按 Skill 的安全输入方式填写：
 
 ```bash
 python3 "$SKILL_DIR/scripts/credentials.py" --out "$RUN_DIR/credentials.json"
@@ -107,13 +107,15 @@ python3 "$SKILL_DIR/scripts/batch_verify.py" --stage "$RUN_DIR/stage-chain" --co
 
 所有CLI请求显式去掉envproxy，验证TUN能独立工作。国内站点成功还要有DIRECT路由证据，Claude/出口trace要有末端组证据和实际IP。IPv4、可用的fake-IP IPv6域名流分别记录；不能用一个HTTP200泛称服务登录/账号功能正常。
 
+已有 Claude 错误的分诊与可选低频网络测时见 [verification.md](verification.md)；不增加登录、token 刷新或推理／会话验收项。
+
 `verify.py isolated-fault` 是安全的隔离核心双段故障验证；它不代表用户系统的TUN故障已经通过。先确认该隔离测试通过，再取得服务实际有效配置的完整私有副本，按 `verification.md` 执行：
 
 ```bash
 python3 "$SKILL_DIR/scripts/verify.py" live-fault --allow-live-fault --config "$REAL_RUNTIME_SNAPSHOT" --expected-exit-ip "$EXPECTED_EXIT_IP" --recovery-dir "$RUN_DIR/live-fault-recovery" --report "$RUN_DIR/live-fault.json"
 ```
 
-真实snapshot和core预检不一致会拒绝，不能为了过检查填假字段。独立看门狗armed后才开始两段故障，每次恢复并复测；live模式不杀系统核心。用户授权了这整套配置，故障测试不必重复泛泛询问；但不要在未准备恢复的情况下主动断网。报告与恢复目录均须全新、在Git仓库外。
+真实snapshot和core预检不一致会拒绝，不能为了过检查填假字段。独立看门狗armed后才开始两段故障，每次恢复并复测；live模式不杀系统核心。取得所需变更和临时断线测试授权后按范围执行，不重复询问；未准备恢复不得主动断网。报告与恢复目录均须全新、在Git仓库外。
 
 ## 6. 最后加固
 
@@ -157,6 +159,7 @@ python3 "$SKILL_DIR/scripts/hardening.py" restore --backup "$RUN_DIR/before-term
 | 节点入口DNS | DNS开启时的节点解析与拨号，专用策略审核；有修复时给出受控比较、精确范围及持久生效证据 |
 | 国内域名和IP | 成功响应+对应DIRECT规则日志 |
 | Claude和终端出口 | TUN类型/路由+独立trace实际IP，代理环境变量已禁用 |
+| 网络速度对照（可选） | 固定末端/公开测点的少量手动样本，逐次耗时、失败比例与时段；不触发模型请求 |
 | IPv6/UDP | 支持则真实端到端验证，不支持则海外REJECT、国内保留 |
 | 两段断线 | 健康基线→明确拒绝注入→国内成功/海外失败→恢复健康，watchdog状态 |
 | DNS泄漏 | 浏览器完整结果的解析器国家/运营商，无中国解析器出现在海外测试 |

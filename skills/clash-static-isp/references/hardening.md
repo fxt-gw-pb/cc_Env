@@ -24,16 +24,22 @@ scutil --proxy | grep -E 'HTTPEnable|HTTPSEnable|SOCKSEnable'
 
 先 `hardening.py audit`，本地报告只显示键名、文件、行号和是否存在，不输出值。检查 shell 启动文件及显式source、进程继承环境、launchctl、npm、Git（含URL级）、所有用户相关的 Claude 配置目录。`CLAUDE_CONFIG_DIR` 账号隔离别名不是中转；多个账号目录都要检查。
 
+审计只产生候选项；按授权范围清理确认的残留，不能仅凭键名删除仍在使用的企业代理／网关。
+
 `hardening.py clean --apply` 只删审核过的简单独立 proxy／Anthropic BASE URL 赋值、npm/Git精确代理键、Claude env中的对应项。条件块、函数、复杂别名、`export A=... B=...`、命令串、动态source等必须人工审查，不能用一个宽泛grep/sed删除整行。保留 `ANTHROPIC_API_KEY`、auth token、models、plugins、hooks、permissions 和正常账号别名。代理配置本身不证明某账号曾经用中转，也不构成平台封禁风险的充分证据。
 
 launchctl值若确认是残留，仅对确认的键 `launchctl unsetenv <键名>`；此前记录其值到私有恢复资料而不打印。系统环境值和包含复杂脚本的残留必须在最终报告列明，不能因为自动脚本没删就说全部干净。
 
-已启动的终端和应用保留旧环境；删除 `.zshrc` 不会修改父进程。完成后关闭重开终端及 Claude Code。现有终端可执行：
+已启动的终端和应用保留旧环境；删除 `.zshrc` 不会修改父进程。完成后在用户允许重启的范围重新启动终端及 Claude Code，不能强停未保存任务。现有终端可执行：
 
 ```bash
 unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY no_proxy NO_PROXY
 ```
 
 只在确认存在且确属中转时再 unset 对应 BASE URL 键。新的 login interactive shell 应不再生成残留。运行 `fresh-shell` 时清除测试父进程的继承代理值，并明确该隔离条件，不能假称既有父进程也已经清空。
+
+从本机配置或已有 `/status` 输出复核实际 proxy、provider／认证方式及必要 CA，不为验收启动新会话；报告只记录是否符合预期，不回显带凭据的 URL。官方支持 HTTP(S) 代理变量及 `NO_PROXY`；不支持直接把 SOCKS URL 配给 CLI 环境代理，不影响 Mihomo 在 TUN 下使用现有 SOCKS5 末端链。
+
+仅在有 `claude agents`、`--bg`、`/background` 等实际使用证据时检查后台 supervisor：它可能保留首次启动时的环境，重开 shell 不等于后台任务更新。结合用户级／managed settings 的有效配置和当前版本文档判断是否需要授权重启，不能默认停止全部后台任务。不要默认关闭 TLS 校验、调大超时或禁用流式 watchdog 来掩盖故障。依据 [Claude Code 网络配置](https://code.claude.com/docs/en/network-config)。
 
 所有清理都有独立文件备份和哈希校验；恢复发现后续编辑先停下，不能覆盖新内容。

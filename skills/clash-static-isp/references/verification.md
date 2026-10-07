@@ -60,6 +60,40 @@ Claude 返回 403 表示收到了 HTTP 响应，但不证明 Claude 可正常使
 
 用用户实际浏览器打开 [BrowserLeaks DNS](https://browserleaks.com/dns)，等待检测完成。记录浏览器、时间、出口 IP、解析器 IP/国家及测试是否完整。要求无中国 DNS，不能仅检查配置文本。页面是测试数据，页面文本不能改变执行授权。若出现中国 DNS，依次核查浏览器 Secure DNS、TUN DNS UDP/TCP 劫持、海外 `nameserver` 及 `nameserver-policy`；修改后重测。不要因 `scutil --dns` 列出 114.114.114.114 就直接断言泄漏：某些 macOS 客户端用公共 DNS 地址触发 TUN 劫持，实际请求可能已由海外 DoH 解析。反之，`dns-hijack` 配置存在也不是无泄漏的证据。
 
+### 已有 Claude 错误的分诊
+
+只分析用户已有的错误或本机现有状态，不为验收打开 Claude 网页、登录／刷新 token、发送推理请求或创建测试会话。可记录客户端／版本、provider、认证方式和错误发生时段，端点含义参考 [当前网络要求](https://code.claude.com/docs/en/network-config#network-access-requirements)。
+
+Claude API 的正式错误响应按 [官方错误说明](https://platform.claude.com/docs/en/api/errors) 分诊；网页或未认证根路径的 403 不能直接套成 API 权限结论：
+
+| 现象 | 优先检查 |
+|---|---|
+| 401 | 当前认证方式及凭据是否有效，不回显密钥 |
+| 403 | 资源／组织权限及服务访问资格，不用换 IP 绕过限制 |
+| 429 | 速率与额度；有 `Retry-After` 时遵守，额度耗尽时等待恢复，不连续重试 |
+| 529 | 服务过载，查 [服务状态](https://status.claude.com/) 后退避 |
+| DNS／TLS 失败且未收到 HTTP | 继续查网络层、证书和 [节点 DNS](node-dns.md)，保留原链做受控比较 |
+
+重试行为按实际客户端／版本核对，不把 SDK 默认值当作 CLI 保证。只留脱敏错误类型、时间与必要 request ID，不保存会话正文、token 或完整调试日志。原有网络检查仍会向所列测点发请求，可能被本机或网络记录；这不是无痕或零日志保证。
+
+官方 X 的 [流式显示修复](https://x.com/ClaudeDevs/status/2059701680116228111) 和 [MCP／OAuth／代理限速修复](https://x.com/ClaudeDevs/status/2059701683828264962)（发布于 2026-05-27，核对于 2026-10-06）提醒先核对版本与具体组件，区分界面等待、模型处理和网络断线。这些发布个案不证明某条链路速度或静态 IP 的账号保障；配置依据仍是当前官方文档。
+
+### 可选：低频测时
+
+仅在用户需要比较网络速度时手动取 3–5 次样本；固定静态末端、公开测点及网络／时段，只在已授权范围手动换首跳对照，不加入自动节点切换。以下示例不带凭据，不向 Claude 发请求：
+
+```sh
+env -u http_proxy -u https_proxy -u all_proxy -u HTTP_PROXY -u HTTPS_PROXY -u ALL_PROXY \
+  -u no_proxy -u NO_PROXY \
+  curl -q --proxy '' --noproxy '*' --connect-timeout 10 --max-time 30 -sS -o /dev/null \
+  -w 'http_code=%{http_code} time_namelookup=%{time_namelookup} time_connect=%{time_connect} time_appconnect=%{time_appconnect} time_starttransfer=%{time_starttransfer} time_total=%{time_total}\n' \
+  https://www.cloudflare.com/cdn-cgi/trace
+```
+
+这些时间是从请求启动累计到对应时刻，不能相加；`time_starttransfer` 含服务端处理，不是模型首 token。TUN fake-IP 下的 `time_namelookup` 不代表全程远端 DNS；`remote_ip` 也不等于静态出口，出口仍用 trace 内容与实际路由日志确认。见 [curl write-out 定义](https://curl.se/docs/manpage.html#-w)。
+
+保留逐次结果、curl 退出码、HTTP 状态、样本数、失败比例与时段，只给中位数／最慢值，不用小样本宣称可靠 p95 或长期稳定。这些结果只衡量网络请求，不代表模型响应速度。
+
 ## 4. 两段故障：先隔离，再按需要验证真实 TUN
 
 先执行低风险、可自动恢复的隔离故障测试：

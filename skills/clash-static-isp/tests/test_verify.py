@@ -58,6 +58,12 @@ def api_rules(config):
 
 
 class VerificationTests(unittest.TestCase):
+    def setUp(self):
+        # These probes and controllers are mocked; port allocation stays offline.
+        ports = patch.object(verify, "unused_port", return_value=41002)
+        ports.start()
+        self.addCleanup(ports.stop)
+
     def test_clean_env_case_insensitive_does_not_remove_auth(self):
         env = {"http_proxy": "x", "HTTPS_PROXY": "y", "ALL_PROXY": "z", "no_proxy": "*", "ANTHROPIC_API_KEY": "retain", "PATH": "/bin"}
         self.assertEqual(verify.clean_env(env), {"ANTHROPIC_API_KEY": "retain", "PATH": "/bin"})

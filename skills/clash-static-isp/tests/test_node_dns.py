@@ -53,6 +53,12 @@ def comparison_row(status="passed", first_hop_failure=False, code=None):
 
 
 class NodeDNSTests(unittest.TestCase):
+    def setUp(self):
+        # Pure unit fixtures never bind sockets; no core uses this synthetic port.
+        ports = patch.object(node_dns.verify, "unused_port", return_value=41001)
+        ports.start()
+        self.addCleanup(ports.stop)
+
     def test_dns_ipv6_nodes_and_ordinary_policy_stay_identical(self):
         original = fixture()
         saved = copy.deepcopy(original)
