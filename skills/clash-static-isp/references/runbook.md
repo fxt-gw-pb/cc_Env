@@ -2,6 +2,10 @@
 
 命令中的目录和节点都是**运行时发现的值**。先读取 Skill，再执行；这不是一个可以不看状态就粘贴的全部安装脚本。
 
+## 0. 可选前置清理
+
+首先按 [主 Skill](../SKILL.md) 询问是否先运行关联的 [claude-cleanup](claude-cleanup.md)。选择跳过就继续本流程；选择先清理则先读取并核实外部 Skill，完成审计、备份和用户选择的交互确认，再进入静态代理信息收集。仅提出前置问题不会执行清理，也不会授权删除或重置全部状态。用户在本轮已经明确选择时沿用该选择。
+
 ## 本地运行目录和依赖
 
 把 `SKILL_DIR` 设为安装后的 Skill 绝对路径，把 `RUN_DIR` 设为本次独立私有目录（Git仓库之外），使用已确认的 Python 3.11+：
@@ -18,7 +22,7 @@ python3 -m venv "$RUN_DIR/venv"
 
 ## 1. 提问、发现、备份
 
-一开始收集协议、IP/主机、端口及账号信息；密码按 Skill 的安全输入方式填写：
+完成可选前置选择后，收集协议、IP/主机、端口及账号信息；密码按 Skill 的安全输入方式填写：
 
 ```bash
 python3 "$SKILL_DIR/scripts/credentials.py" --out "$RUN_DIR/credentials.json"
@@ -152,6 +156,7 @@ python3 "$SKILL_DIR/scripts/hardening.py" restore --backup "$RUN_DIR/before-term
 
 | 项目 | 必要证据 |
 |---|---|
+| 可选Claude清理前置 | 用户选择执行或跳过；执行时记录外部Skill版本、实际完成项与其独立备份／恢复资料 |
 | 备份与恢复 | 客户端+服务范围、哈希、恢复预检、绝对路径 |
 | 全部当前订阅配置覆盖 | 原清单UID数=已配置UID数，原节点定义/订阅URL保持，provider覆盖 |
 | 每个节点网络结果 | 首跳名、订阅、静态出口观察、状态/失败原因；不通不删 |

@@ -10,7 +10,9 @@ Skill 位于 [`skills/clash-static-isp`](skills/clash-static-isp/SKILL.md)。复
 使用 $clash-static-isp，为我的 Clash 全部现有订阅完成分流、静态 ISP 链式代理、检查和恢复准备。
 ```
 
-开始时提供**你自己的**静态 ISP 代理协议、主机/IP、端口和账号信息；密码使用本机隐藏输入或受支持的安全表单。仓库不提供代理服务，不包含真实账号或订阅。
+开始时 Skill 会先询问是否运行关联的 [claude-cleanup](https://github.com/suyuan2022/suyuan-skill/blob/main/claude-cleanup/SKILL.md)，审计并选择 Claude 本机状态清理／本地 ID 重置。可以跳过；选择执行仍需完成外部 Skill 的具体操作确认。此关联不是完整设备／浏览器指纹清除承诺，外部脚本不包含在 cc_Env ZIP 中。调用与依赖说明见 [claude-cleanup.md](skills/clash-static-isp/references/claude-cleanup.md)。
+
+完成可选前置选择后，提供**你自己的**静态 ISP 代理协议、主机/IP、端口和账号信息；密码使用本机隐藏输入或受支持的安全表单。仓库不提供代理服务，不包含真实账号或订阅。
 
 ## 覆盖流程
 

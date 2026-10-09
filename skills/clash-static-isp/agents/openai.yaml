@@ -1,4 +1,4 @@
 interface:
   display_name: "Clash 分流与静态 ISP 链式代理"
   short_description: "为全部订阅复现严格分流、节点切换、静态出口、TUN 与 DNS 加固及断线验证"
-  default_prompt: "使用 $clash-static-isp，从收集我的静态 ISP 代理信息开始，为 Clash 全部现有订阅完成分流、链式代理、检查和恢复准备。"
+  default_prompt: "使用 $clash-static-isp，先询问是否运行 claude-cleanup，再收集我的静态 ISP 代理信息，为 Clash 全部现有订阅完成分流、链式代理、检查和恢复准备。"
