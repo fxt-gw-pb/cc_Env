@@ -94,10 +94,50 @@ function applyOverlay(input, options, ruleData) {
   };
   for (const name of names) visit(name);
 
+  // Automatic first-hop failover: when the current original node fails, switch
+  // to another original node of the same subscription; never to DIRECT. It is
+  // only enabled with a confirmed preferred node. Otherwise the group remains a
+  // fail-closed select on REJECT instead of silently auto-picking a node.
+  const failoverOption = opts.upstream_failover === undefined || opts.upstream_failover === null || opts.upstream_failover === true
+    ? {} : opts.upstream_failover;
+  if (failoverOption !== false && (typeof failoverOption !== "object" || Array.isArray(failoverOption)))
+    fail("upstream_failover must be true, false or an object");
+  if (failoverOption !== false && failoverOption.enabled !== undefined && typeof failoverOption.enabled !== "boolean")
+    fail("invalid upstream_failover enabled");
+  let failover = null;
+  if (failoverOption !== false && failoverOption.enabled !== false) {
+    for (const key of Object.keys(failoverOption))
+      if (!["enabled", "url", "interval", "timeout", "max_failed_times"].includes(key)) fail("unknown upstream_failover field: " + key);
+    const bounded = (key, low, high, fallback) => {
+      const value = failoverOption[key] === undefined ? fallback : failoverOption[key];
+      if (!Number.isInteger(value) || value < low || value > high) fail("invalid upstream_failover " + key);
+      return value;
+    };
+    const url = failoverOption.url === undefined ? "https://www.gstatic.com/generate_204" : failoverOption.url;
+    if (typeof url !== "string" || !/^https?:\/\/[^\s#,]+$/.test(url)) fail("invalid upstream_failover url");
+    // Probes leave from every candidate node directly, not via the static exit:
+    // never aim them at the protected service itself.
+    const authority = url.replace(/^https?:\/\//, "").split(/[/?]/)[0];
+    if (authority.includes("@")) fail("invalid upstream_failover url");
+    const probeHost = authority.replace(/:\d+$/, "").replace(/\.$/, "").toLowerCase();
+    if (/(^|\.)(claude\.ai|anthropic\.com)$/.test(probeHost)) fail("upstream_failover url must not probe a protected service");
+    // Each probe tests every candidate node: probe large pools less often.
+    const nodeCount = new Set([...names, ...providerNodeNames]).size;
+    const settings = {url, interval: bounded("interval", 30, 86400, nodeCount > 20 ? 300 : 60),
+      timeout: bounded("timeout", 1000, 30000, 5000), max_failed_times: bounded("max_failed_times", 1, 20, 2)};
+    if (validPreferred && names.includes(preferred)) failover = settings;
+  }
   const choices = validPreferred && names.includes(preferred) ? [preferred, ...names.filter(n => n !== preferred)] : ["REJECT", ...names];
-  const upstreamGroup = {name: upstream, type: "select", proxies: choices, "empty-fallback": "REJECT",
-    "default-selected": validPreferred ? preferred : "REJECT", interval: 0, lazy: true};
+  const upstreamGroup = failover
+    ? {name: upstream, type: "fallback", proxies: choices, "empty-fallback": "REJECT", "default-selected": preferred,
+       url: failover.url, interval: failover.interval, timeout: failover.timeout, "max-failed-times": failover.max_failed_times, lazy: true}
+    : {name: upstream, type: "select", proxies: choices, "empty-fallback": "REJECT",
+       "default-selected": validPreferred ? preferred : "REJECT", interval: 0, lazy: true};
   if (providerNames.length) upstreamGroup.use = providerNames;
+  // Provider nodes in a failover group need the same probes as listed nodes.
+  if (failover) for (const provider of Object.values(providers))
+    provider["health-check"] = {...provider["health-check"], enable: true, url: failover.url,
+      interval: failover.interval, timeout: failover.timeout, lazy: true};
   const caps = opts.verified_capabilities || {};
   const udp = caps.udp === true, literal6 = caps.literal_ipv6 === true;
   config.proxies = originalProxies;
@@ -217,7 +257,7 @@ function applyOverlay(input, options, ruleData) {
   config.profile = {...(config.profile || {}), "store-selected": true, "store-fake-ip": true};
   config["x-clash-static-isp"] = {schema_version: 1, stage: opts.stage, upstream_group: upstream,
     exit_group: terminal, static_proxy_name: staticName, preferred_node: validPreferred ? preferred : null,
-    owned_groups: [...new Set([upstream, terminal])], rule_providers: ids,
+    upstream_failover: failover, owned_groups: [...new Set([upstream, terminal])], rule_providers: ids,
     approved_lan_rules: copy(approvedRules),
     approved_lan_dns_keys: Object.keys(opts.approved_lan_dns_policy || {}),
     verified_capabilities: {udp, literal_ipv6: literal6}};

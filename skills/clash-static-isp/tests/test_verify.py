@@ -45,6 +45,17 @@ def fixture():
                               "verified_capabilities": {"udp": False, "literal_ipv6": False}}}
 
 
+def failover_fixture():
+    config = fixture()
+    config["proxies"].insert(1, {"name": "node second", "type": "socks5", "server": "192.0.2.2", "port": 10000})
+    settings = {"url": "https://probe.example.test/generate_204", "interval": 60, "timeout": 5000, "max_failed_times": 2}
+    config["proxy-groups"][0].update({"type": "fallback", "proxies": ["node original", "node second"],
+                                      "default-selected": "node original", "url": settings["url"], "interval": 60,
+                                      "timeout": 5000, "max-failed-times": 2, "lazy": True})
+    config["x-clash-static-isp"]["upstream_failover"] = settings
+    return config
+
+
 def api_rules(config):
     result = []
     for rule in config["rules"]:
@@ -136,6 +147,56 @@ class VerificationTests(unittest.TestCase):
         rules[1]["proxy"] = "STATIC-EXIT-FAIL-CLOSED"
         proxies["UPSTREAM-FAIL-CLOSED"]["all"] += ["DIRECT"]
         self.assertEqual(verify.audit_live(client, config, verify.names_from(config))["status"], "failed")
+
+    def test_upstream_failover_audit_requires_recorded_original_node_policy(self):
+        config = failover_fixture()
+        self.assertEqual(verify.audit_config(config, verify.names_from(config))["status"], "passed")
+        def broken(change):
+            value = failover_fixture()
+            change(value)
+            rows = verify.audit_config(value, verify.names_from(value))["checks"]
+            return "upstream_policy" in [r["check"] for r in rows if r["status"] == "failed"]
+        self.assertTrue(broken(lambda c: c["x-clash-static-isp"].pop("upstream_failover")))
+        self.assertTrue(broken(lambda c: c["proxy-groups"][0].update(type="url-test")))
+        self.assertTrue(broken(lambda c: c["proxy-groups"][0]["proxies"].insert(0, "REJECT")))
+        self.assertTrue(broken(lambda c: c["proxy-groups"][0].update(url="https://other.example.test/204")))
+        self.assertTrue(broken(lambda c: c["proxy-groups"][0].update(interval=0)))
+        self.assertTrue(broken(lambda c: c["proxy-groups"][0].update(timeout=True)))
+        # A select group cannot silently replace recorded failover, and vice versa.
+        self.assertTrue(broken(lambda c: c["proxy-groups"][0].update(type="select")))
+        plain = fixture()
+        plain["x-clash-static-isp"]["upstream_failover"] = None
+        self.assertEqual(verify.audit_config(plain, verify.names_from(plain))["status"], "passed")
+
+    def test_failover_is_pinned_for_per_node_tests_and_all_first_hops_fail(self):
+        config = failover_fixture()
+        pinned = copy.deepcopy(config)
+        self.assertTrue(verify.pin_upstream(pinned, "UPSTREAM-FAIL-CLOSED"))
+        group = pinned["proxy-groups"][0]
+        self.assertEqual((group["type"], group["interval"], group["proxies"]), ("select", 0, config["proxy-groups"][0]["proxies"]))
+        for key in ("url", "timeout", "max-failed-times"):
+            self.assertNotIn(key, group)
+        self.assertEqual(pinned["proxies"], config["proxies"])
+        self.assertFalse(verify.pin_upstream(fixture(), "UPSTREAM-FAIL-CLOSED"))
+        raw = {p["name"] for p in config["proxies"]}
+        self.assertEqual(verify.fault_targets("first-hop", "node original", config["proxy-groups"][0], raw),
+                         {"node original", "node second"})
+        self.assertEqual(verify.fault_targets("static-endpoint", "STATIC-ISP", config["proxy-groups"][0], raw), {"STATIC-ISP"})
+        self.assertEqual(verify.fault_targets("first-hop", "node original", fixture()["proxy-groups"][0], raw), {"node original"})
+
+    def test_live_failover_type_and_selection_are_recorded(self):
+        config = failover_fixture()
+        proxies = {g["name"]: {"type": "Selector", "all": g["proxies"], "now": g["proxies"][0]} for g in config["proxy-groups"]}
+        proxies["UPSTREAM-FAIL-CLOSED"]["type"] = "Fallback"
+        proxies["STATIC-ISP"] = {"dialer-proxy": "UPSTREAM-FAIL-CLOSED"}
+        proxies["auto"] = {"type": "URLTest", "now": "node second"}
+        values = {"/configs": {"mode": "rule", "tun": config["tun"]}, "/proxies": {"proxies": proxies}, "/rules": {"rules": api_rules(config)}}
+        client = SimpleNamespace(request=lambda method, path: values[path])
+        self.assertEqual(verify.audit_live(client, config, verify.names_from(config))["status"], "passed")
+        self.assertEqual(verify.selected_nodes(client), {"UPSTREAM-FAIL-CLOSED": "node original", "STATIC-EXIT-FAIL-CLOSED": "STATIC-ISP"})
+        proxies["UPSTREAM-FAIL-CLOSED"]["type"] = "Selector"
+        failed = [r["check"] for r in verify.audit_live(client, config, verify.names_from(config))["checks"] if r["status"] == "failed"]
+        self.assertEqual(failed, ["live_upstream_type"])
 
     def test_fault_requires_explicit_reject_and_healthy_domestic(self):
         result = {"results": [{"name": "domestic", "status": "passed"},

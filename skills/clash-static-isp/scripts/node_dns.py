@@ -70,7 +70,7 @@ def scope_guard(source, names, node):
     groups = {g["name"]: g for g in source.get("proxy-groups", [])}
     up, out, static = (names[k] for k in ("upstream_group", "exit_group", "static_proxy_name"))
     if (node not in proxies or up not in groups or out not in groups or static not in proxies
-            or groups[up].get("type") != "select" or node not in groups[up].get("proxies", [])
+            or groups[up].get("type") not in ("select", "fallback") or node not in groups[up].get("proxies", [])
             or groups[out].get("type") != "select" or groups[out].get("proxies") != [static]
             or proxies[static].get("type") not in ("socks5", "http")
             or proxies[static].get("dialer-proxy") != up):
@@ -140,6 +140,8 @@ def prepare(source, folder, args, names, replacement=None):
     if "proxy-server-nameserver-policy" in normalized["dns"]:
         normalized["dns"]["proxy-server-nameserver-policy"] = normalize_node_policy(normalized["dns"]["proxy-server-nameserver-policy"], host)
     result = verify.isolated_config(normalized, folder, args.interface, args.asset_base or Path(args.config).parent)
+    # Compare one exact node: automatic failover must not answer for it.
+    verify.pin_upstream(result, names["upstream_group"])
     if replacement is not None:
         result["dns"].setdefault("proxy-server-nameserver-policy", {})[host] = copy.deepcopy(replacement)
     # Assertions document the experiment's controlled variables. Only the

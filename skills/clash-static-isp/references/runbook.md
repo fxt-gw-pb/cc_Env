@@ -71,7 +71,7 @@ python3 "$SKILL_DIR/scripts/rules.py" fetch --cache "$RUN_DIR/rule-cache" --lock
 
 `reviewed:true` 表示执行者已经检查该订阅的原LAN规则、选择、provider和DNS，不是跳过检查的按钮。每个remote/local UID恰好一项。不得因示例数组为空就丢弃原有LAN规则；明确保留到 `approved_lan_rules`／其对应provider。专用节点DNS仅放审核后的 `approved_node_dns_policy`；审核包含 DNS 开启时的解析与实际连接，不能只检查原订阅里是否存在。若发生重连／首跳超时，运行 [node-dns.md](node-dns.md) 的原策略→精确替代→原策略复测，再将有证据的精确条目写回本地 plan。provider快照须读取本地provider缓存并核对，不能凭空填 `cached:true`。
 
-无唯一已有选择时询问用户；确实未知可设 `preferred_node:null`，此时海外拒绝，不能标网络验收完成。已配置的上游组优先使用其运行选择，不能仅根据GLOBAL的旧值猜测。原始节点含未知类型也保留，核心不支持时明确停止适配该项。
+无唯一已有选择时询问用户；确实未知可设 `preferred_node:null`，此时海外拒绝，不能标网络验收完成。`upstream_failover` 可省略（默认开启，仅在首选是该订阅已列出的原节点时生效）；设 `false` 为纯手动 select；也可写对象覆盖 `url`、`interval`（30–86400 秒）、`timeout`（毫秒）、`max_failed_times`，未知字段直接拒绝。已配置的上游组优先使用其运行选择，不能仅根据GLOBAL的旧值猜测。原始节点含未知类型也保留，核心不支持时明确停止适配该项。
 
 ## 3. 先验证分流
 
@@ -85,7 +85,7 @@ python3 "$SKILL_DIR/scripts/verge.py" stage --root "$CLASH_DIR" --plan "$RUN_DIR
 python3 "$SKILL_DIR/scripts/verge.py" apply --stage "$RUN_DIR/stage-split" --backup "$RUN_DIR/before-split" --apply
 ```
 
-应用前需通过UI退出Clash；脚本会检查未退出就拒绝。重开后激活每份订阅，核对规则模式、TUN、生成DNS、手动组和当前选择；系统代理可以在最终阶段关，也可在确认TUN健康后提前关。先验证国内DIRECT、Claude走首跳、首跳失败不直连。
+应用前需通过UI退出Clash；脚本会检查未退出就拒绝。重开后激活每份订阅，核对规则模式、TUN、生成DNS、上游组类型（自动切换为 Fallback，否则 Selector）和当前选择；系统代理可以在最终阶段关，也可在确认TUN健康后提前关。先验证国内DIRECT、Claude走首跳、首跳失败不直连。
 
 若当前机器已经完整链式配置，先审计原分流阶段，不要拆掉静态链来“重演”历史。`process-history.md` 说明历史顺序，Skill必须满足最终目标而不是强迫不必要的网络中断。
 

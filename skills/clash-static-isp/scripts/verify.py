@@ -339,6 +339,35 @@ def rule_sequence_matches(rules, actual_rules):
     return True
 
 
+def upstream_policy_ok(group, failover):
+    """A manual select, or the recorded automatic failover among original nodes only."""
+    members = group.get("proxies") or []
+    if not members:
+        return False
+    if group.get("type") == "select":
+        return not failover
+    if group.get("type") != "fallback" or not isinstance(failover, dict):
+        return False
+    # REJECT in a fallback list is skipped once probed dead, which would turn a
+    # missing preferred node into a silent automatic pick.
+    return (isinstance(group.get("url"), str) and group["url"].startswith(("https://", "http://"))
+            and group["url"] == failover.get("url") and members[0] == group.get("default-selected")
+            and all(type(group.get(key)) is int and group[key] > 0 for key in ("interval", "timeout", "max-failed-times"))
+            and group.get("lazy") is True and not set(members) & {"REJECT", "REJECT-DROP"})
+
+
+def pin_upstream(config, upstream):
+    """Per-node tests must exercise exactly the chosen node; automatic failover
+    would silently carry a dead node's test traffic through another node."""
+    for group in config.get("proxy-groups", []):
+        if group.get("name") == upstream and group.get("type") == "fallback":
+            for key in ("url", "timeout", "max-failed-times", "expected-status"):
+                group.pop(key, None)
+            group.update({"type": "select", "interval": 0, "lazy": True})
+            return True
+    return False
+
+
 def audit_config(config, names):
     groups = {g["name"]: g for g in config.get("proxy-groups", [])}
     proxies = {p["name"]: p for p in config.get("proxies", [])}
@@ -359,7 +388,7 @@ def audit_config(config, names):
               check("no_group_direct", bool(groups) and all(not (set(g.get("proxies", [])) & UNSAFE_MEMBERS) for g in groups.values())),
               check("no_unsafe_dependencies", not unsafe_dependencies(config)),
               check("group_empty_fallback_reject", all(g.get("empty-fallback") in ("REJECT", "REJECT-DROP") for g in groups.values())),
-              check("upstream_select", groups.get(upstream, {}).get("type") == "select" and bool(groups.get(upstream, {}).get("proxies"))),
+              check("upstream_policy", upstream_policy_ok(groups.get(upstream, {}), config.get("x-clash-static-isp", {}).get("upstream_failover"))),
               check("no_dialer_cycles", not graph_cycles(config)),
               check("final_match", bool(rules) and rules[-1] == "MATCH," + exit_group)]
     if chain:
@@ -424,6 +453,9 @@ def audit_live(client, config, names):
                   check("live_no_group_direct", all(g["name"] in proxies and not (set(proxies[g["name"]].get("all", [])) & UNSAFE_MEMBERS) for g in config.get("proxy-groups", []))),
                   check("live_final_match", bool(rules) and rules[-1].get("type", "").lower() == "match" and rules[-1].get("proxy") == names["exit_group"]),
                   check("live_rule_sequence", rule_sequence_matches(config.get("rules", []), rules))]
+        upstream_type = next((g.get("type") for g in config.get("proxy-groups", []) if g["name"] == names["upstream_group"]), None)
+        checks.append(check("live_upstream_type", proxies.get(names["upstream_group"], {}).get("type", "").lower()
+                            == {"select": "selector", "fallback": "fallback"}.get(upstream_type or "")))
         if names["stage"] == "static-chain":
             static = proxies.get(names["static_proxy_name"], {})
             checks += [check("live_static_dialer", static.get("dialer-proxy") == names["upstream_group"]),
@@ -586,8 +618,9 @@ def isolated_config(source, folder, interface, asset_base):
 
 
 def selected_nodes(client):
+    # Fallback groups accept a manual choice too; record and restore their node.
     return {name: value["now"] for name, value in client.request("GET", "/proxies")["proxies"].items()
-            if value.get("type", "").lower() == "selector" and value.get("now")}
+            if value.get("type", "").lower() in ("selector", "fallback") and value.get("now")}
 
 
 def select_nodes(client, selections):
@@ -654,6 +687,16 @@ def close_test_connections(client, result):
         md = connection.get("metadata", {})
         if (md.get("host"), str(md.get("sourcePort"))) in wanted:
             client.request("DELETE", "/connections/" + quote(connection["id"], safe=""))
+
+
+def fault_targets(stage, node, upstream_group, raw_nodes):
+    """Proxies to fail for one injected fault. With automatic failover a single
+    failed first hop would just switch nodes, leaving the fail-closed path
+    untested, so every materialized candidate first hop must fail."""
+    targets = {node}
+    if stage == "first-hop" and upstream_group.get("type") == "fallback":
+        targets |= set(upstream_group.get("proxies", [])) & set(raw_nodes)
+    return targets
 
 
 def restore_live(client, snapshot, selections, names):
@@ -735,6 +778,11 @@ def live_fault_check(args, source, names, client):
     if upstream not in raw_nodes or names["static_proxy_name"] not in raw_nodes:
         result.update({"status": "not-tested", "reason": "Live fault injection requires materialized proxies in the actual snapshot; do not rewrite a provider node just for this test"})
         return result
+    upstream_group = next((g for g in source.get("proxy-groups", []) if g.get("name") == names["upstream_group"]), {})
+    failover = upstream_group.get("type") == "fallback"
+    if failover and upstream_group.get("use"):
+        result.update({"status": "not-tested", "reason": "Automatic failover could reach provider nodes that cannot be faulted in the snapshot; use isolated-fault"})
+        return result
     # Unlike isolated temp files, retain this private recovery material until
     # the operator removes it; it remains usable after parent death.
     folder = private_destination(args.recovery_dir)
@@ -772,7 +820,10 @@ def live_fault_check(args, source, names, client):
             if live_preflight(client, source, names)["status"] != "passed":
                 raise RuntimeError("Runtime changed since the healthy snapshot")
             fault = copy.deepcopy(source)
-            next(p for p in fault["proxies"] if p["name"] == node)["dialer-proxy"] = "REJECT"
+            targets = fault_targets(stage, node, upstream_group, raw_nodes)
+            for proxy in fault["proxies"]:
+                if proxy["name"] in targets:
+                    proxy["dialer-proxy"] = "REJECT"
             client.request("PUT", "/configs?force=true", {"payload": json.dumps(fault, ensure_ascii=False)})
             select_nodes(client, selections)
             before = client.request("GET", "/proxies")["proxies"].get(node, {}).get("dialer-proxy") == "REJECT"
@@ -834,6 +885,7 @@ def isolated_check(args, source, names):
         if source_audit["status"] != "passed":
             return {"status": "failed", "configuration": source_audit, "network": {"status": "not-tested"}}
         config = isolated_config(source, folder, args.interface, args.asset_base or Path(args.config).parent)
+        pinned = pin_upstream(config, names["upstream_group"])
         healthy = folder / "healthy.json"
         private_write(healthy, config)
         with (folder / "core.log").open("wb") as log:
@@ -841,7 +893,8 @@ def isolated_check(args, source, names):
             core = subprocess.Popen([args.core, "-d", str(folder), "-f", str(healthy)], stdout=log, stderr=subprocess.STDOUT, env=clean_env())
             writer, watcher = None, None
             result = {"status": "unavailable", "configuration": source_audit,
-                      "scope": "isolated core, TUN disabled, explicit local HTTP entry",
+                      "scope": "isolated core, TUN disabled, explicit local HTTP entry"
+                               + ("; upstream failover pinned to the tested node" if pinned else ""),
                       "live_tun_faults": {"status": "not-tested"}}
             try:
                 client = Controller(unix=str(folder / "controller.sock"), timeout=5)
