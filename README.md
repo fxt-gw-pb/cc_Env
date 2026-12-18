@@ -1,6 +1,6 @@
 # cc_Env
 
-面向 Claude 使用环境的可复用 Codex Skill：从 Clash 国内／海外分流，到所有订阅的手动节点切换、静态 ISP 链式出口和最终加固。
+面向 Claude 使用环境的可复用 Codex Skill：从 Clash 国内／海外分流，到所有订阅的节点自动选择（当前节点能用就不动，失效才换）、静态 ISP 链式出口和最终加固。
 
 ## 使用
 
@@ -18,7 +18,7 @@ Skill 位于 [`skills/clash-static-isp`](skills/clash-static-isp/SKILL.md)。复
 
 1. 发现实际客户端、生效配置和全部现有订阅，完整备份。
 2. 严格筛选国内域名＋国内 IP 直连，保留 LAN；未知域名走海外。
-3. 保留原始节点，配置可手动切换、断线不回落直连的海外组。
+3. 保留原始节点，配置断线不回落直连的海外组：分流阶段手动选节点；接入静态出口后自动选节点，当前节点失效时在同一订阅内换一个。
 4. 全订阅接入“原节点 → 静态 ISP”的末端链，逐节点记录连通性。
 5. TUN 接管命令行、海外 DNS 经末端、验证两段断线及恢复。
 6. BrowserLeaks DNS 检查、关闭 Mac 系统代理、清理终端和 Claude 中转残留。
@@ -29,6 +29,8 @@ Skill 位于 [`skills/clash-static-isp`](skills/clash-static-isp/SKILL.md)。复
 已纳入后续重连故障修复：[节点入口 DNS 诊断](skills/clash-static-isp/references/node-dns.md)。用 DNS 始终开启的受控实验区分节点专用解析问题；仅对证实有问题的精确主机覆写，不改变海外 DNS、静态出口或其他订阅。提供 `node_dns.py compare` 隔离诊断脚本和精确覆写优先级回归测试。
 
 自动文件适配器针对 **macOS + Clash Verge Rev 2.5.5**；使用 Mihomo 1.19.31 验证。其他客户端／版本需要先核对扩展顺序。生成脚本、隔离核心、真实 TUN 测试是不同层的验证；不能以离线通过冒充全部节点已连通。
+
+接入静态出口后，首跳节点默认自动选择（Mihomo `url-test`，两层组）：当前节点能用就一直用，失效才在该订阅的原节点之间换，恢复后也不会跳回去，不回落直连。出口 IP 固定，所以换首跳不影响网站看到的地址；分流阶段没有固定出口，仍由用户手动选节点。流量／到期提示等占位节点和高倍率节点不进候选；plan 中设 `"upstream_failover": false` 可恢复纯手动。逐节点测试和节点 DNS 诊断会在隔离副本中临时固定所测节点，避免自动切换掩盖失效节点。该功能已在 Mihomo 1.19.33 隔离核心上实测换节点、恢复后不跳回和全部失效时拒绝。
 
 已有错误的分诊与可选低频网络测时见 [verification.md](skills/clash-static-isp/references/verification.md)。本流程不添加 Claude 登录、token 刷新或推理／会话测试。固定出口用于保持路径一致，不保证响应速度、账号状态或服务可用性。
 

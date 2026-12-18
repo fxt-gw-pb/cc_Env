@@ -45,6 +45,19 @@ def fixture():
                               "verified_capabilities": {"udp": False, "literal_ipv6": False}}}
 
 
+def failover_fixture():
+    config = fixture()
+    config["proxies"].insert(1, {"name": "node second", "type": "socks5", "server": "192.0.2.2", "port": 10000})
+    config["proxies"].insert(2, {"name": "node excluded", "type": "socks5", "server": "192.0.2.3", "port": 10000})
+    probe = {"url": "http://probe.example.test/generate_204", "expected-status": "204", "interval": 30, "timeout": 5000,
+             "lazy": False, "empty-fallback": "REJECT"}
+    config["proxy-groups"][0] = {"name": "UPSTREAM-FAIL-CLOSED", "type": "url-test", "proxies": ["UPSTREAM-AUTO"], **probe}
+    config["proxy-groups"].append({"name": "UPSTREAM-AUTO", "type": "url-test", "hidden": True, **probe,
+                                   "proxies": ["node original", "node second"], "tolerance": 300, "max-failed-times": 2})
+    config["x-clash-static-isp"]["upstream_failover"] = {"url": probe["url"], "auto_group": "UPSTREAM-AUTO", "exclude_nodes": ["node excluded"]}
+    return config
+
+
 def api_rules(config):
     result = []
     for rule in config["rules"]:
@@ -136,6 +149,65 @@ class VerificationTests(unittest.TestCase):
         rules[1]["proxy"] = "STATIC-EXIT-FAIL-CLOSED"
         proxies["UPSTREAM-FAIL-CLOSED"]["all"] += ["DIRECT"]
         self.assertEqual(verify.audit_live(client, config, verify.names_from(config))["status"], "failed")
+
+    def test_automatic_selection_audit_requires_recorded_original_node_policy(self):
+        config = failover_fixture()
+        self.assertEqual(verify.audit_config(config, verify.names_from(config))["status"], "passed")
+        def broken(change):
+            value = failover_fixture()
+            change(value["proxy-groups"][0], value["proxy-groups"][-1], value)
+            rows = verify.audit_config(value, verify.names_from(value))["checks"]
+            return "upstream_policy" in [r["check"] for r in rows if r["status"] == "failed"]
+        self.assertFalse(broken(lambda up, auto, c: None))
+        self.assertTrue(broken(lambda up, auto, c: c["x-clash-static-isp"].pop("upstream_failover")))
+        # fallback always returns to the first listed node, so it is no longer accepted.
+        self.assertTrue(broken(lambda up, auto, c: auto.update(type="fallback")))
+        self.assertTrue(broken(lambda up, auto, c: up.update(type="fallback")))
+        self.assertTrue(broken(lambda up, auto, c: up["proxies"].append("node original")))
+        self.assertTrue(broken(lambda up, auto, c: auto["proxies"].insert(0, "REJECT")))
+        self.assertTrue(broken(lambda up, auto, c: auto["proxies"].insert(0, "STATIC-EXIT-FAIL-CLOSED")))
+        self.assertTrue(broken(lambda up, auto, c: auto.update(url="https://other.example.test/204")))
+        self.assertTrue(broken(lambda up, auto, c: auto.pop("tolerance")))
+        self.assertTrue(broken(lambda up, auto, c: auto.update(hidden=False)))
+        self.assertTrue(broken(lambda up, auto, c: auto.update(interval=0)))
+        self.assertTrue(broken(lambda up, auto, c: up.update(timeout=True)))
+        # A select group cannot silently replace recorded automatic selection, and vice versa.
+        self.assertTrue(broken(lambda up, auto, c: up.update(type="select")))
+        plain = fixture()
+        plain["x-clash-static-isp"]["upstream_failover"] = None
+        self.assertEqual(verify.audit_config(plain, verify.names_from(plain))["status"], "passed")
+
+    def test_automatic_selection_is_pinned_for_per_node_tests_and_all_first_hops_fail(self):
+        config = failover_fixture()
+        pinned = copy.deepcopy(config)
+        self.assertTrue(verify.pin_upstream(pinned, "UPSTREAM-FAIL-CLOSED"))
+        group = pinned["proxy-groups"][0]
+        # Nodes outside the automatic pool must stay testable; the static proxy is never a first hop.
+        self.assertEqual((group["type"], group["interval"], group["proxies"]), ("select", 0, ["node original", "node second", "node excluded"]))
+        self.assertNotIn("url", group)
+        self.assertEqual([g["name"] for g in pinned["proxy-groups"]], ["UPSTREAM-FAIL-CLOSED", "STATIC-EXIT-FAIL-CLOSED"])
+        self.assertEqual(pinned["proxies"], config["proxies"])
+        self.assertFalse(verify.pin_upstream(fixture(), "UPSTREAM-FAIL-CLOSED"))
+        raw = {p["name"] for p in config["proxies"]}
+        auto = verify.automatic_group(config, "UPSTREAM-FAIL-CLOSED")
+        self.assertEqual(verify.fault_targets("first-hop", "node original", auto, raw), {"node original", "node second"})
+        self.assertEqual(verify.fault_targets("static-endpoint", "STATIC-ISP", auto, raw), {"STATIC-ISP"})
+        self.assertIsNone(verify.automatic_group(fixture(), "UPSTREAM-FAIL-CLOSED"))
+        self.assertEqual(verify.fault_targets("first-hop", "node original", None, raw), {"node original"})
+
+    def test_live_automatic_groups_are_checked_but_never_recorded_as_choices(self):
+        config = failover_fixture()
+        types = {"url-test": "URLTest", "select": "Selector"}
+        proxies = {g["name"]: {"type": types[g["type"]], "all": g["proxies"], "now": g["proxies"][-1]} for g in config["proxy-groups"]}
+        proxies["STATIC-ISP"] = {"dialer-proxy": "UPSTREAM-FAIL-CLOSED"}
+        values = {"/configs": {"mode": "rule", "tun": config["tun"]}, "/proxies": {"proxies": proxies}, "/rules": {"rules": api_rules(config)}}
+        client = SimpleNamespace(request=lambda method, path: values[path])
+        self.assertEqual(verify.audit_live(client, config, verify.names_from(config))["status"], "passed")
+        self.assertEqual(verify.selected_nodes(client), {"STATIC-EXIT-FAIL-CLOSED": "STATIC-ISP"})
+        self.assertEqual(verify.current_first_hop(proxies, "UPSTREAM-FAIL-CLOSED"), "node second")
+        proxies["UPSTREAM-AUTO"]["type"] = "Fallback"
+        failed = [r["check"] for r in verify.audit_live(client, config, verify.names_from(config))["checks"] if r["status"] == "failed"]
+        self.assertEqual(failed, ["live_automatic_group"])
 
     def test_fault_requires_explicit_reject_and_healthy_domestic(self):
         result = {"results": [{"name": "domestic", "status": "passed"},
@@ -279,6 +351,84 @@ class VerificationTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("MIHOMO_TEST_BINARY"), "Set MIHOMO_TEST_BINARY for isolated localhost integration")
 class IsolatedCoreIntegration(unittest.TestCase):
+    def test_recovered_node_is_not_switched_back_to(self):
+        """The reason for url-test plus tolerance: no return to a flapping node."""
+        up = {"fast": True, "slow": True}
+        delay = {"fast": 0.0, "slow": 0.1}
+        def serve(name):
+            class Handler(http.server.BaseHTTPRequestHandler):
+                # Answers as an HTTP proxy would, for both forwarded and tunneled probes.
+                protocol_version = "HTTP/1.1"
+                def reply(self, code):
+                    if not up[name]:
+                        self.close_connection = True
+                        return
+                    time.sleep(delay[name])
+                    self.send_response(code)
+                    if code != 200:
+                        self.send_header("Content-Length", "0")
+                    self.end_headers()
+                def do_CONNECT(self):
+                    self.reply(200)
+                def do_HEAD(self):
+                    self.reply(204)
+                do_GET = do_HEAD
+                def log_message(self, *args):
+                    pass
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server.daemon_threads = True
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            return server
+        servers = {name: serve(name) for name in up}
+        probe = {"url": "http://probe.example.test/generate_204", "expected-status": "204", "interval": 3600, "timeout": 2000,
+                 "lazy": False, "empty-fallback": "REJECT"}
+        source = {"mode": "rule", "dns": {"enable": False}, "rules": ["MATCH,REJECT"],
+                  "proxies": [{"name": name, "type": "http", "server": "127.0.0.1", "port": server.server_port} for name, server in servers.items()],
+                  "proxy-groups": [{"name": "UP", "type": "url-test", "proxies": ["AUTO"], **probe},
+                                   {"name": "AUTO", "type": "url-test", "hidden": True, "proxies": ["fast", "slow"], "tolerance": 300, **probe}]}
+        try:
+            with tempfile.TemporaryDirectory(prefix="csi-test-", dir="/tmp") as temp:
+                folder = Path(temp)
+                config = verify.isolated_config(source, folder, "lo0" if verify.sys.platform == "darwin" else "lo", folder)
+                verify.private_write(folder / "config.json", config)
+                with (folder / "core.log").open("wb") as log:
+                    core = subprocess.Popen([os.environ["MIHOMO_TEST_BINARY"], "-d", str(folder), "-f", str(folder / "config.json")],
+                                            stdout=log, stderr=subprocess.STDOUT, env=verify.clean_env())
+                    try:
+                        client = verify.Controller(unix=str(folder / "controller.sock"), timeout=10)
+                        def node():
+                            return verify.current_first_hop(client.request("GET", "/proxies")["proxies"], "UP")
+                        def measured():
+                            live = client.request("GET", "/proxies")["proxies"]
+                            return all(live[name].get("history") for name in up)
+                        for _ in range(100):
+                            try:
+                                if measured():
+                                    break
+                            except OSError:
+                                pass
+                            time.sleep(0.1)
+                        else:
+                            self.fail("Startup probes did not finish")
+                        def reprobe():
+                            client.request("GET", "/group/AUTO/delay?timeout=2000&url=" + verify.quote(probe["url"], safe=""))
+                            return node()
+                        self.assertEqual(reprobe(), "fast")
+                        with self.assertRaises(Exception):  # A remembered node name cannot pin the visible group.
+                            client.request("PUT", "/proxies/UP", {"name": "fast"})
+                        up["fast"] = False
+                        self.assertEqual(reprobe(), "slow")
+                        up["fast"] = True
+                        self.assertEqual([reprobe() for _ in range(3)], ["slow"] * 3)
+                        self.assertTrue(client.request("GET", "/proxies")["proxies"]["fast"]["alive"])
+                    finally:
+                        core.terminate()
+                        core.wait(timeout=5)
+        finally:
+            for server in servers.values():
+                server.shutdown()
+                server.server_close()
+
     def test_live_fault_control_path_on_dummy_core_only(self):
         """Exercise live machinery on our no-TUN core with synthetic probes.
 

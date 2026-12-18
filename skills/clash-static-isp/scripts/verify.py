@@ -339,6 +339,66 @@ def rule_sequence_matches(rules, actual_rules):
     return True
 
 
+def automatic_group(config, upstream):
+    """The hidden group that really picks nodes behind a one-member upstream, or None."""
+    groups = {g["name"]: g for g in config.get("proxy-groups", [])}
+    group = groups.get(upstream, {})
+    members = group.get("proxies") or []
+    if group.get("type") != "url-test" or len(members) != 1 or group.get("use"):
+        return None
+    return groups.get(members[0])
+
+
+def upstream_policy_ok(config, upstream, failover):
+    """A manual select, or the recorded automatic selection among original nodes only."""
+    groups = {g["name"]: g for g in config.get("proxy-groups", [])}
+    group = groups.get(upstream, {})
+    if group.get("type") == "select":
+        return not failover and bool(group.get("proxies"))
+    auto = automatic_group(config, upstream)
+    if auto is None or not isinstance(failover, dict) or auto["name"] != failover.get("auto_group"):
+        return False
+    members = auto.get("proxies") or []
+    probes = all(isinstance(g.get("url"), str) and g["url"].startswith(("https://", "http://")) and g["url"] == failover.get("url")
+                 and all(type(g.get(key)) is int and g[key] > 0 for key in ("interval", "timeout"))
+                 and g.get("lazy") is False for g in (group, auto))
+    # Tolerance is what keeps the current node; without it every probe round can
+    # move to a marginally faster node. REJECT or a nested group must not be a candidate.
+    return (probes and auto.get("type") == "url-test" and auto.get("hidden") is True and bool(members or auto.get("use"))
+            and all(type(auto.get(key)) is int and auto[key] > 0 for key in ("tolerance", "max-failed-times"))
+            and not set(members) & ({"REJECT", "REJECT-DROP"} | set(groups)))
+
+
+def first_hop_nodes(config, upstream):
+    """Every materialized original node that could carry the static proxy."""
+    return [p["name"] for p in config.get("proxies", [])
+            if p.get("dialer-proxy") != upstream and str(p.get("type", "")).lower() not in UNSAFE_TYPES | {"reject", "reject-drop", "dns"}]
+
+
+def pin_upstream(config, upstream):
+    """Per-node tests must exercise exactly the chosen node; automatic selection
+    would silently carry a dead node's test traffic through another node. Nodes
+    kept out of the automatic pool stay testable."""
+    auto = automatic_group(config, upstream)
+    if auto is None:
+        return False
+    group = {"name": upstream, "type": "select", "proxies": first_hop_nodes(config, upstream),
+             "empty-fallback": "REJECT", "interval": 0, "lazy": True}
+    if auto.get("use"):
+        group["use"] = auto["use"]
+    config["proxy-groups"] = [group if g["name"] == upstream else g for g in config["proxy-groups"] if g["name"] != auto["name"]]
+    return True
+
+
+def current_first_hop(proxies, name):
+    """Follow the live selection through nested groups to the node in use."""
+    seen = set()
+    while name not in seen and proxies.get(name, {}).get("all"):
+        seen.add(name)
+        name = proxies[name].get("now")
+    return name
+
+
 def audit_config(config, names):
     groups = {g["name"]: g for g in config.get("proxy-groups", [])}
     proxies = {p["name"]: p for p in config.get("proxies", [])}
@@ -359,14 +419,14 @@ def audit_config(config, names):
               check("no_group_direct", bool(groups) and all(not (set(g.get("proxies", [])) & UNSAFE_MEMBERS) for g in groups.values())),
               check("no_unsafe_dependencies", not unsafe_dependencies(config)),
               check("group_empty_fallback_reject", all(g.get("empty-fallback") in ("REJECT", "REJECT-DROP") for g in groups.values())),
-              check("upstream_select", groups.get(upstream, {}).get("type") == "select" and bool(groups.get(upstream, {}).get("proxies"))),
+              check("upstream_policy", upstream_policy_ok(config, upstream, config.get("x-clash-static-isp", {}).get("upstream_failover"))),
               check("no_dialer_cycles", not graph_cycles(config)),
               check("final_match", bool(rules) and rules[-1] == "MATCH," + exit_group)]
     if chain:
         checks += [check("static_socks_or_http", proxies.get(static_name, {}).get("type") in ("socks5", "http")),
                    check("static_dials_upstream", proxies.get(static_name, {}).get("dialer-proxy") == upstream),
                    check("exit_only_static", groups.get(exit_group, {}).get("type") == "select" and groups.get(exit_group, {}).get("proxies") == [static_name]),
-                   check("static_not_in_upstream", static_name not in groups.get(upstream, {}).get("proxies", []))]
+                   check("static_not_in_upstream", all(static_name not in g.get("proxies", []) for n, g in groups.items() if n != exit_group))]
     # Any domain must stop before China-IP classification, including a foreign
     # domain that returns a Chinese address. Do not infer safety from GEOIP alone.
     domain_pos = [i for i, r in enumerate(rules) if r == "DOMAIN-REGEX,.," + exit_group]
@@ -424,6 +484,14 @@ def audit_live(client, config, names):
                   check("live_no_group_direct", all(g["name"] in proxies and not (set(proxies[g["name"]].get("all", [])) & UNSAFE_MEMBERS) for g in config.get("proxy-groups", []))),
                   check("live_final_match", bool(rules) and rules[-1].get("type", "").lower() == "match" and rules[-1].get("proxy") == names["exit_group"]),
                   check("live_rule_sequence", rule_sequence_matches(config.get("rules", []), rules))]
+        upstream_type = next((g.get("type") for g in config.get("proxy-groups", []) if g["name"] == names["upstream_group"]), None)
+        checks.append(check("live_upstream_type", proxies.get(names["upstream_group"], {}).get("type", "").lower()
+                            == {"select": "selector", "url-test": "urltest"}.get(upstream_type or "")))
+        auto = automatic_group(config, names["upstream_group"])
+        if auto is not None:
+            checks.append(check("live_automatic_group", proxies.get(auto["name"], {}).get("type", "").lower() == "urltest"
+                                and not proxies.get(names["upstream_group"], {}).get("use")
+                                and proxies.get(names["upstream_group"], {}).get("all") == [auto["name"]]))
         if names["stage"] == "static-chain":
             static = proxies.get(names["static_proxy_name"], {})
             checks += [check("live_static_dialer", static.get("dialer-proxy") == names["upstream_group"]),
@@ -586,6 +654,7 @@ def isolated_config(source, folder, interface, asset_base):
 
 
 def selected_nodes(client):
+    # Automatic groups choose for themselves; restoring a node there would pin it.
     return {name: value["now"] for name, value in client.request("GET", "/proxies")["proxies"].items()
             if value.get("type", "").lower() == "selector" and value.get("now")}
 
@@ -654,6 +723,16 @@ def close_test_connections(client, result):
         md = connection.get("metadata", {})
         if (md.get("host"), str(md.get("sourcePort"))) in wanted:
             client.request("DELETE", "/connections/" + quote(connection["id"], safe=""))
+
+
+def fault_targets(stage, node, auto_group, raw_nodes):
+    """Proxies to fail for one injected fault. With automatic selection a single
+    failed first hop would just switch nodes, leaving the fail-closed path
+    untested, so every materialized candidate first hop must fail."""
+    targets = {node}
+    if stage == "first-hop" and auto_group:
+        targets |= set(auto_group.get("proxies", [])) & set(raw_nodes)
+    return targets
 
 
 def restore_live(client, snapshot, selections, names):
@@ -730,10 +809,14 @@ def live_fault_check(args, source, names, client):
         result["faults"] = {"status": "not-tested", "reason": "Healthy real TUN baseline is required"}
         return result
     selections = selected_nodes(client)
-    upstream = selections.get(names["upstream_group"])
+    upstream = current_first_hop(client.request("GET", "/proxies")["proxies"], names["upstream_group"])
     raw_nodes = {p["name"] for p in source.get("proxies", [])}
     if upstream not in raw_nodes or names["static_proxy_name"] not in raw_nodes:
         result.update({"status": "not-tested", "reason": "Live fault injection requires materialized proxies in the actual snapshot; do not rewrite a provider node just for this test"})
+        return result
+    auto_group = automatic_group(source, names["upstream_group"])
+    if auto_group and auto_group.get("use"):
+        result.update({"status": "not-tested", "reason": "Automatic selection could reach provider nodes that cannot be faulted in the snapshot; use isolated-fault"})
         return result
     # Unlike isolated temp files, retain this private recovery material until
     # the operator removes it; it remains usable after parent death.
@@ -772,7 +855,10 @@ def live_fault_check(args, source, names, client):
             if live_preflight(client, source, names)["status"] != "passed":
                 raise RuntimeError("Runtime changed since the healthy snapshot")
             fault = copy.deepcopy(source)
-            next(p for p in fault["proxies"] if p["name"] == node)["dialer-proxy"] = "REJECT"
+            targets = fault_targets(stage, node, auto_group, raw_nodes)
+            for proxy in fault["proxies"]:
+                if proxy["name"] in targets:
+                    proxy["dialer-proxy"] = "REJECT"
             client.request("PUT", "/configs?force=true", {"payload": json.dumps(fault, ensure_ascii=False)})
             select_nodes(client, selections)
             before = client.request("GET", "/proxies")["proxies"].get(node, {}).get("dialer-proxy") == "REJECT"
@@ -834,6 +920,7 @@ def isolated_check(args, source, names):
         if source_audit["status"] != "passed":
             return {"status": "failed", "configuration": source_audit, "network": {"status": "not-tested"}}
         config = isolated_config(source, folder, args.interface, args.asset_base or Path(args.config).parent)
+        pinned = pin_upstream(config, names["upstream_group"])
         healthy = folder / "healthy.json"
         private_write(healthy, config)
         with (folder / "core.log").open("wb") as log:
@@ -841,7 +928,8 @@ def isolated_check(args, source, names):
             core = subprocess.Popen([args.core, "-d", str(folder), "-f", str(healthy)], stdout=log, stderr=subprocess.STDOUT, env=clean_env())
             writer, watcher = None, None
             result = {"status": "unavailable", "configuration": source_audit,
-                      "scope": "isolated core, TUN disabled, explicit local HTTP entry",
+                      "scope": "isolated core, TUN disabled, explicit local HTTP entry"
+                               + ("; automatic node selection pinned to the tested node" if pinned else ""),
                       "live_tun_faults": {"status": "not-tested"}}
             try:
                 client = Controller(unix=str(folder / "controller.sock"), timeout=5)
