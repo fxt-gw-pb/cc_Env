@@ -75,83 +75,112 @@ test('preserves every original node and never schedules old health checks', () =
   const output = applyOverlay(input, options(), RULES);
   assert.deepEqual(input, original);
   assert.deepEqual(output.proxies.slice(0, -1), original.proxies);
-  assert.deepEqual(output['proxy-groups'].map(g => g.name), ['UPSTREAM-FAIL-CLOSED', 'STATIC-EXIT-FAIL-CLOSED']);
-  assert.deepEqual(output['proxy-groups'].map(g => g.type), ['fallback', 'select']);
-  assert.equal(output['proxy-groups'][0].proxies.includes('DIRECT'), false);
-  assert.deepEqual(output['proxy-groups'][0].proxies, ['A', 'Unknown']);
+  assert.deepEqual(output['proxy-groups'].map(g => g.name), ['UPSTREAM-FAIL-CLOSED', 'STATIC-EXIT-FAIL-CLOSED', 'UPSTREAM-AUTO']);
+  assert.deepEqual(output['proxy-groups'].map(g => g.type), ['url-test', 'select', 'url-test']);
+  assert.equal(output['proxy-groups'].some(g => g.proxies.includes('DIRECT')), false);
+  assert.deepEqual(output['proxy-groups'][2].proxies, ['A', 'Unknown']);
   assert.equal(output.proxies.at(-1)['dialer-proxy'], 'UPSTREAM-FAIL-CLOSED');
 });
 
-test('independent subscriptions keep their own selected nodes, missing preferred rejects', () => {
+const manual = extra => options({upstream_failover: false, ...extra});
+const group = (output, name) => output['proxy-groups'].find(g => g.name === name);
+
+test('manual mode: independent subscriptions keep their own selected nodes, missing preferred rejects', () => {
   for (const selected of ['One', 'Another']) {
-    const output = applyOverlay({proxies: [node(selected), node('Other')]}, options({preferred_node: selected}), RULES);
+    const output = applyOverlay({proxies: [node(selected), node('Other')]}, manual({preferred_node: selected}), RULES);
     assert.equal(output['proxy-groups'][0]['default-selected'], selected);
   }
-  const output = applyOverlay(source(), options({preferred_node: 'gone'}), RULES);
+  const output = applyOverlay(source(), manual({preferred_node: 'gone'}), RULES);
   assert.deepEqual(output['proxy-groups'][0].proxies, ['REJECT', 'A', 'Unknown']);
   assert.equal(output['proxy-groups'][0]['default-selected'], 'REJECT');
   assert.equal(output['x-clash-static-isp'].preferred_node, null);
-  // A probed-dead REJECT would be skipped by a fallback group: no silent auto-pick.
-  assert.equal(output['proxy-groups'][0].type, 'select');
-  assert.equal(output['proxy-groups'][0].interval, 0);
+  assert.deepEqual([output['proxy-groups'][0].type, output['proxy-groups'][0].interval], ['select', 0]);
   assert.equal(output['x-clash-static-isp'].upstream_failover, null);
 });
 
-test('automatic first-hop failover switches only among original nodes, confirmed node first', () => {
+test('automatic selection: one-member visible group over a hidden sticky pool of original nodes', () => {
   const output = applyOverlay(source(), options(), RULES);
-  const up = output['proxy-groups'][0];
-  assert.equal(up.type, 'fallback');
-  assert.deepEqual(up.proxies, ['A', 'Unknown']);
-  assert.equal(up['default-selected'], 'A');
-  assert.deepEqual([up.url, up.interval, up.timeout, up['max-failed-times'], up.lazy, up['empty-fallback']],
-    ['https://www.gstatic.com/generate_204', 60, 5000, 2, true, 'REJECT']);
-  for (const unsafe of ['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS']) assert.equal(up.proxies.includes(unsafe), false);
-  assert.deepEqual(output['x-clash-static-isp'].upstream_failover,
-    {url: 'https://www.gstatic.com/generate_204', interval: 60, timeout: 5000, max_failed_times: 2});
-  // The static exit still dials only the upstream group; the exit group stays a single-member select.
+  const up = group(output, 'UPSTREAM-FAIL-CLOSED'), auto = group(output, 'UPSTREAM-AUTO');
+  // Nothing in the visible group can be pinned by a click or a remembered choice.
+  assert.deepEqual([up.type, up.proxies, up.hidden, up['default-selected']], ['url-test', ['UPSTREAM-AUTO'], undefined, undefined]);
+  assert.deepEqual([auto.type, auto.hidden, auto.proxies], ['url-test', true, ['A', 'Unknown']]);
+  assert.deepEqual([auto.tolerance, auto['max-failed-times']], [300, 2]);
+  for (const g of [up, auto]) assert.deepEqual([g.url, g['expected-status'], g.interval, g.timeout, g.lazy, g['empty-fallback']],
+    ['http://www.gstatic.com/generate_204', '204', 30, 5000, false, 'REJECT']);
+  for (const unsafe of ['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS']) assert.equal(auto.proxies.includes(unsafe), false);
   assert.equal(output.proxies.at(-1)['dialer-proxy'], 'UPSTREAM-FAIL-CLOSED');
   assert.deepEqual([output['proxy-groups'][1].type, output['proxy-groups'][1].proxies], ['select', ['STATIC-ISP']]);
-  // Split stage: the same failover group is the terminal.
+  assert.equal(output['x-clash-static-isp'].upstream_failover.auto_group, 'UPSTREAM-AUTO');
+  assert.ok(output['x-clash-static-isp'].owned_groups.includes('UPSTREAM-AUTO'));
+  // The exit is fixed, so no preferred node is needed for automatic selection.
+  assert.deepEqual(group(applyOverlay(source(), options({preferred_node: null}), RULES), 'UPSTREAM-AUTO').proxies, ['A', 'Unknown']);
+  // Without a static exit, switching nodes would switch the visible exit IP.
   const split = applyOverlay(source(), options({stage: 'split'}), RULES);
-  assert.equal(split['proxy-groups'][0].type, 'fallback');
+  assert.deepEqual([split['proxy-groups'].length, split['proxy-groups'][0].type], [1, 'select']);
   assert.equal(split.rules.at(-1), 'MATCH,UPSTREAM-FAIL-CLOSED');
 });
 
-test('failover can be disabled or tuned; malformed settings stop rendering', () => {
+test('notices, placeholders, excluded and expensive nodes stay defined but leave the automatic pool', () => {
+  const names = ['剩余流量：10 GB', '12 天后重置流量', '套餐到期：2030-01-01', '🌐官网：example.invalid', '防失联(备用地址)', '请手动更新订阅并重新连接',
+    'Website: example.invalid', 'Balance: 1 GiB', '2030-01-01 00:00:00 (UTC+8)', 'N1', 'N2 (0.6x)', 'N3丨1x', 'N4[0.5]', 'N5 0.3x', 'Flaky', 'Costly 2x', 'Costly丨10x', 'Costly[2.0]'];
+  const input = {proxies: [...names.map(node), {...node('Local'), server: '127.0.0.1'}]};
+  const output = applyOverlay(input, options({upstream_failover: {exclude_nodes: ['Flaky', 'No longer listed']}}), RULES);
+  assert.deepEqual(group(output, 'UPSTREAM-AUTO').proxies, ['N1', 'N2 (0.6x)', 'N3丨1x', 'N4[0.5]', 'N5 0.3x']);
+  assert.deepEqual(output.proxies.slice(0, -1), input.proxies);
+  // With fewer than five cheap nodes, availability matters more than the multiplier.
+  const few = applyOverlay({proxies: [node('N1'), node('Costly 2x')]}, options(), RULES);
+  assert.deepEqual(group(few, 'UPSTREAM-AUTO').proxies, ['N1', 'Costly 2x']);
+  // Nothing usable: fail closed instead of dialing a notice.
+  const none = applyOverlay({proxies: [node('套餐到期：2030-01-01')]}, options({preferred_node: null}), RULES);
+  assert.deepEqual([none['proxy-groups'][0].type, none['proxy-groups'][0]['default-selected']], ['select', 'REJECT']);
+});
+
+test('automatic selection can be disabled or tuned; malformed settings stop rendering', () => {
   for (const off of [false, {enabled: false}]) {
     const output = applyOverlay(source(), options({upstream_failover: off}), RULES);
-    assert.deepEqual([output['proxy-groups'][0].type, output['proxy-groups'][0].interval], ['select', 0]);
+    assert.deepEqual([output['proxy-groups'][0].type, output['proxy-groups'][0].interval, output['proxy-groups'].length], ['select', 0, 2]);
     assert.equal(output['proxy-groups'][0].url, undefined);
     assert.equal(output['x-clash-static-isp'].upstream_failover, null);
   }
-  const tuned = applyOverlay(source(), options({upstream_failover:
-    {url: 'https://probe.example.invalid/204', interval: 120, timeout: 3000, max_failed_times: 3}}), RULES)['proxy-groups'][0];
-  assert.deepEqual([tuned.url, tuned.interval, tuned.timeout, tuned['max-failed-times']], ['https://probe.example.invalid/204', 120, 3000, 3]);
-  for (const bad of [{interval: 0}, {interval: 10}, {interval: 60.5}, {timeout: '5000'}, {max_failed_times: 0},
-                     {url: 'ftp://probe.example.invalid'}, {url: 'https://probe.example.invalid/#x'}, {intervl: 60}, 'yes', [],
+  const tuned = group(applyOverlay(source(), options({group_names: {auto: 'AUTO'}, upstream_failover:
+    {url: 'https://probe.example.invalid/ok', expected_status: '200-299', interval: 120, timeout: 3000, max_failed_times: 3, tolerance: 500}}), RULES), 'AUTO');
+  assert.deepEqual([tuned.url, tuned['expected-status'], tuned.interval, tuned.timeout, tuned['max-failed-times'], tuned.tolerance],
+    ['https://probe.example.invalid/ok', '200-299', 120, 3000, 3, 500]);
+  for (const bad of [{interval: 0}, {interval: 10}, {interval: 60.5}, {timeout: '5000'}, {max_failed_times: 0}, {tolerance: 0}, {max_rate: 0},
+                     {exclude_nodes: 'A'}, {exclude_nodes: [1]}, {expected_status: 204}, {url: 'ftp://probe.example.invalid'},
+                     {url: 'https://probe.example.invalid/#x'}, {intervl: 60}, 'yes', [],
                      {url: 'https://claude.ai/'}, {url: 'https://API.Anthropic.com:443/v1'}, {url: 'https://claude.ai./'},
                      {url: 'https://user@claude.ai/'}, {enabled: 'no'}])
     assert.throws(() => applyOverlay(source(), options({upstream_failover: bad}), RULES), /upstream_failover/, JSON.stringify(bad));
+  assert.throws(() => applyOverlay(source(), options({group_names: {auto: 'STATIC-ISP'}}), RULES), /collide/);
 });
 
 test('large node pools are probed less often', () => {
   const pool = count => ({proxies: Array.from({length: count}, (_, i) => node('N' + i))});
-  assert.equal(applyOverlay(pool(20), options({preferred_node: 'N0'}), RULES)['proxy-groups'][0].interval, 60);
-  assert.equal(applyOverlay(pool(21), options({preferred_node: 'N0'}), RULES)['proxy-groups'][0].interval, 300);
+  assert.equal(group(applyOverlay(pool(60), options(), RULES), 'UPSTREAM-AUTO').interval, 30);
+  assert.equal(group(applyOverlay(pool(61), options(), RULES), 'UPSTREAM-AUTO').interval, 60);
 });
 
-test('provider nodes in an active failover group get the same probes', () => {
-  const input = {proxies: [node('A')], 'proxy-providers': {pool: {type: 'inline', payload: [node('P')],
+test('provider nodes join the automatic pool with the same probes and filters', () => {
+  const input = {proxies: [node('A')], 'proxy-providers': {pool: {type: 'inline', payload: [node('P'), node('P (x)'), node('套餐到期：2030-01-01')],
     'health-check': {enable: false, url: 'https://old.example.invalid', interval: 5}}}};
+  const output = applyOverlay(input, options({upstream_failover: {exclude_nodes: ['P (x)']}}), RULES);
+  const up = group(output, 'UPSTREAM-FAIL-CLOSED'), auto = group(output, 'UPSTREAM-AUTO');
+  assert.deepEqual([up.use, auto.use, auto.proxies], [undefined, ['pool'], ['A']]);
+  const filter = new RegExp(auto['exclude-filter'].replace('(?i)', ''), 'i');
+  assert.deepEqual(['P', 'P (x)', '套餐到期：2030-01-01'].map(n => filter.test(n)), [false, true, true]);
+  assert.deepEqual(output['proxy-providers'].pool['health-check'], {enable: true, url: 'http://www.gstatic.com/generate_204',
+    interval: 30, 'expected-status': '204', timeout: 5000, lazy: false});
+  const off = applyOverlay(input, manual(), RULES);
+  assert.deepEqual([off['proxy-groups'][0].use, off['proxy-providers'].pool['health-check'].enable], [['pool'], false]);
+});
+
+test('subscription extras cannot rewrite destinations or fetch data on their own', () => {
+  const input = {...source(), sniffer: {enable: true, 'override-destination': true}, 'geo-auto-update': true, 'geo-update-interval': 24,
+    'geox-url': {geosite: 'https://data.example.invalid/geosite.dat'}, tun: {enable: true, stack: 'mixed', 'inet6-address': ['fd00::1/126'], 'inet6-route-address': ['::/1']}};
   const output = applyOverlay(input, options(), RULES);
-  assert.equal(output['proxy-groups'][0].type, 'fallback');
-  assert.deepEqual(output['proxy-groups'][0].use, ['pool']);
-  assert.deepEqual(output['proxy-providers'].pool['health-check'],
-    {enable: true, url: 'https://www.gstatic.com/generate_204', interval: 60, timeout: 5000, lazy: true});
-  // A provider-only preferred node keeps the manual select (REJECT stays first).
-  const providerOnly = applyOverlay(input, options({preferred_node: 'P'}), RULES);
-  assert.equal(providerOnly['proxy-groups'][0].type, 'select');
-  assert.equal(providerOnly['proxy-providers'].pool['health-check'].enable, false);
+  for (const key of ['sniffer', 'geo-auto-update', 'geo-update-interval', 'geox-url']) assert.equal(key in output, false, key);
+  assert.deepEqual(output.tun, {enable: true, stack: 'mixed'});
 });
 
 test('foreign domains cannot be reclassified by a CN destination address', () => {
@@ -300,15 +329,17 @@ test('provider-only uses reviewed cached candidates and blocks circular cold boo
   const input = {'proxy-providers': {pool: {type: 'http', url: 'https://subscriptions.example.invalid/list', path: './pool.yaml'}}};
   const opts = options({preferred_node: 'P', provider_nodes: {pool: ['P']}, provider_bootstrap: {pool: {cached: true}}});
   const output = applyOverlay(input, opts, RULES);
-  assert.equal(output['proxy-groups'][0]['default-selected'], 'P');
-  assert.deepEqual(output['proxy-groups'][0].use, ['pool']);
+  assert.deepEqual([group(output, 'UPSTREAM-AUTO').use, group(output, 'UPSTREAM-AUTO').proxies], [['pool'], []]);
   assert.equal(output['proxy-providers'].pool.url, input['proxy-providers'].pool.url);
   assert.equal(output['proxy-providers'].pool.proxy, 'STATIC-EXIT-FAIL-CLOSED');
-  assert.equal(output['proxy-providers'].pool['health-check'].enable, false);
+  assert.equal(output['proxy-providers'].pool['health-check'].enable, true);
+  const byHand = applyOverlay(input, {...opts, upstream_failover: false}, RULES);
+  assert.deepEqual([byHand['proxy-groups'][0]['default-selected'], byHand['proxy-groups'][0].use], ['P', ['pool']]);
+  assert.equal(byHand['proxy-providers'].pool['health-check'].enable, false);
   assert.throws(() => applyOverlay(input, options({preferred_node: 'P'}), RULES), /BOOTSTRAP_BLOCKED/);
   assert.throws(() => applyOverlay({...input, proxies: [node('A')]}, options({preferred_node: 'P', provider_nodes: {pool: ['P']}}), RULES), /BOOTSTRAP_BLOCKED/);
   const inline = {'proxy-providers': {pool: {type: 'inline', payload: [node('P')]}}};
-  assert.equal(applyOverlay(inline, options({preferred_node: 'P'}), RULES)['proxy-groups'][0]['default-selected'], 'P');
+  assert.equal(applyOverlay(inline, manual({preferred_node: 'P'}), RULES)['proxy-groups'][0]['default-selected'], 'P');
 });
 
 test('reachable simple dialer dependencies survive; cycles and dynamic dependencies stop', () => {

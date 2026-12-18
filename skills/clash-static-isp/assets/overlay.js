@@ -24,10 +24,13 @@ function applyOverlay(input, options, ruleData) {
   const terminal = opts.stage === "static-chain"
     ? token(opts.group_names?.exit || "STATIC-EXIT-FAIL-CLOSED", "exit group") : upstream;
   const staticName = opts.stage === "static-chain" ? token(opts.static_proxy?.name || "STATIC-ISP", "static proxy name") : null;
-  if (opts.stage === "static-chain" && new Set([upstream, terminal, staticName]).size !== 3) fail("generated names collide");
+  // Automatic selection needs the fixed static exit: in the split stage another
+  // node would also mean another visible exit IP, so that stage stays manual.
+  const autoName = opts.stage === "static-chain" ? token(opts.group_names?.auto || "UPSTREAM-AUTO", "auto group") : null;
+  if (opts.stage === "static-chain" && new Set([upstream, terminal, staticName, autoName]).size !== 4) fail("generated names collide");
   const builtins = new Set(["DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE", "PASS", "GLOBAL"]);
   const nonProxy = new Set(["direct", "reject", "reject-drop", "compatible", "dns", "pass"]);
-  for (const name of [upstream, terminal, staticName].filter(Boolean)) if (builtins.has(name)) fail("generated name is reserved");
+  for (const name of [upstream, terminal, staticName, autoName].filter(Boolean)) if (builtins.has(name)) fail("generated name is reserved");
   const originalProxies = (config.proxies || []).filter(p => !(old?.static_proxy_name && p.name === old.static_proxy_name));
   const proxyByName = new Map();
   for (const proxy of originalProxies) {
@@ -38,7 +41,7 @@ function applyOverlay(input, options, ruleData) {
   const names = realNodes.map(p => p.name);
   const ownedGroups = new Set(old?.owned_groups || []);
   const sourceGroups = new Map((config["proxy-groups"] || []).filter(g => !ownedGroups.has(g.name)).map(g => [g.name, g]));
-  for (const name of [upstream, terminal, staticName].filter(Boolean))
+  for (const name of [upstream, terminal, staticName, autoName].filter(Boolean))
     if (proxyByName.has(name) || sourceGroups.has(name)) fail("generated name collides with existing definition: " + name);
 
   const providers = copy(config["proxy-providers"] || {});
@@ -66,7 +69,7 @@ function applyOverlay(input, options, ruleData) {
   if (providerNames.length && !names.length && !providerHasBootstrap) fail("BOOTSTRAP_BLOCKED: provider-only chain needs an inline provider or verified readable cache");
   if (validPreferred && !names.includes(preferred) && !bootstrappedProviderNodes.has(preferred))
     fail("BOOTSTRAP_BLOCKED: selected provider node has no verified bootstrap cache");
-  if (providerNodeNames.has(staticName) || providerNodeNames.has(upstream) || providerNodeNames.has(terminal)) fail("provider snapshot collides with generated names");
+  if ([staticName, upstream, terminal, autoName].some(name => providerNodeNames.has(name))) fail("provider snapshot collides with generated names");
 
   // Keep only reachable dependency groups. Unknown or fail-open dependency graphs stop rendering.
   const visiting = new Set(), visited = new Set(), neededGroups = new Map();
@@ -94,26 +97,31 @@ function applyOverlay(input, options, ruleData) {
   };
   for (const name of names) visit(name);
 
-  // Automatic first-hop failover: when the current original node fails, switch
-  // to another original node of the same subscription; never to DIRECT. It is
-  // only enabled with a confirmed preferred node. Otherwise the group remains a
-  // fail-closed select on REJECT instead of silently auto-picking a node.
+  // Automatic first-hop selection: stay on the current node while it works and
+  // move to another original node of the same subscription when it fails; never
+  // to DIRECT. A fallback group is unsuitable: it always returns to the first
+  // listed node after one successful probe, so an unstable first node flaps.
   const failoverOption = opts.upstream_failover === undefined || opts.upstream_failover === null || opts.upstream_failover === true
     ? {} : opts.upstream_failover;
   if (failoverOption !== false && (typeof failoverOption !== "object" || Array.isArray(failoverOption)))
     fail("upstream_failover must be true, false or an object");
   if (failoverOption !== false && failoverOption.enabled !== undefined && typeof failoverOption.enabled !== "boolean")
     fail("invalid upstream_failover enabled");
-  let failover = null;
+  // Subscription notices published as nodes: quota, expiry, website, contact.
+  const noticePattern = "剩余流量|流量已用尽|套餐到期|过期时间|距离下次重置|天后重置|防失联|更新订阅|Telegram|群组|Website:|Balance:|官网[:：]|https?://|^\\d{4}-\\d{2}-\\d{2} ";
+  let failover = null, pool = [];
   if (failoverOption !== false && failoverOption.enabled !== false) {
     for (const key of Object.keys(failoverOption))
-      if (!["enabled", "url", "interval", "timeout", "max_failed_times"].includes(key)) fail("unknown upstream_failover field: " + key);
+      if (!["enabled", "url", "expected_status", "interval", "timeout", "max_failed_times", "tolerance", "max_rate", "exclude_nodes"].includes(key))
+        fail("unknown upstream_failover field: " + key);
     const bounded = (key, low, high, fallback) => {
       const value = failoverOption[key] === undefined ? fallback : failoverOption[key];
       if (!Number.isInteger(value) || value < low || value > high) fail("invalid upstream_failover " + key);
       return value;
     };
-    const url = failoverOption.url === undefined ? "https://www.gstatic.com/generate_204" : failoverOption.url;
+    // Plain HTTP on purpose: about 0.4 KB per probe instead of about 7 KB for
+    // HTTPS, which is what makes frequent probing of every candidate affordable.
+    const url = failoverOption.url === undefined ? "http://www.gstatic.com/generate_204" : failoverOption.url;
     if (typeof url !== "string" || !/^https?:\/\/[^\s#,]+$/.test(url)) fail("invalid upstream_failover url");
     // Probes leave from every candidate node directly, not via the static exit:
     // never aim them at the protected service itself.
@@ -121,23 +129,58 @@ function applyOverlay(input, options, ruleData) {
     if (authority.includes("@")) fail("invalid upstream_failover url");
     const probeHost = authority.replace(/:\d+$/, "").replace(/\.$/, "").toLowerCase();
     if (/(^|\.)(claude\.ai|anthropic\.com)$/.test(probeHost)) fail("upstream_failover url must not probe a protected service");
-    // Each probe tests every candidate node: probe large pools less often.
-    const nodeCount = new Set([...names, ...providerNodeNames]).size;
-    const settings = {url, interval: bounded("interval", 30, 86400, nodeCount > 20 ? 300 : 60),
-      timeout: bounded("timeout", 1000, 30000, 5000), max_failed_times: bounded("max_failed_times", 1, 20, 2)};
-    if (validPreferred && names.includes(preferred)) failover = settings;
+    const expected = failoverOption.expected_status === undefined ? "204" : failoverOption.expected_status;
+    if (typeof expected !== "string" || !/^\d{3}(-\d{3})?$/.test(expected)) fail("invalid upstream_failover expected_status");
+    const maxRate = failoverOption.max_rate === undefined ? 1 : failoverOption.max_rate;
+    if (typeof maxRate !== "number" || !(maxRate > 0)) fail("invalid upstream_failover max_rate");
+    const excluded = failoverOption.exclude_nodes === undefined ? [] : failoverOption.exclude_nodes;
+    if (!Array.isArray(excluded) || excluded.some(n => typeof n !== "string" || !n)) fail("invalid upstream_failover exclude_nodes");
+    const settings = {url, expected_status: expected, timeout: bounded("timeout", 1000, 30000, 5000),
+      max_failed_times: bounded("max_failed_times", 1, 20, 2), tolerance: bounded("tolerance", 50, 10000, 300),
+      max_rate: maxRate, exclude_nodes: [...excluded], auto_group: autoName};
+    const requestedInterval = failoverOption.interval === undefined ? null : bounded("interval", 30, 86400, 30);
+    if (opts.stage === "static-chain") {
+      const notice = new RegExp(noticePattern, "i"), skipped = new Set(excluded);
+      const placeholder = p => /^(127\.|0\.0\.0\.0$|localhost$)/.test(String(p.server || ""));
+      // Traffic multiplier written in the node name, such as "2x", "(0.6x)" or "[2.0]".
+      const rate = n => {
+        const m = n.match(/[丨|(（\[\s](\d+(?:\.\d+)?)\s*[x×倍]/i) || n.match(/\[(\d+(?:\.\d+)?)\]\s*$/);
+        return m ? Number(m[1]) : 1;
+      };
+      const usable = realNodes.filter(p => !notice.test(p.name) && !placeholder(p) && !skipped.has(p.name)).map(p => p.name);
+      const cheap = usable.filter(n => rate(n) <= maxRate);
+      pool = cheap.length >= 5 ? cheap : usable;
+      // Each probe tests every candidate node: probe large pools less often.
+      const nodeCount = new Set([...pool, ...providerNodeNames]).size;
+      settings.interval = requestedInterval ?? (nodeCount > 60 ? 60 : 30);
+      if (pool.length || providerNames.length) failover = settings;
+    }
   }
+  const probe = failover ? {url: failover.url, "expected-status": failover.expected_status, interval: failover.interval,
+    timeout: failover.timeout, lazy: false} : null;
   const choices = validPreferred && names.includes(preferred) ? [preferred, ...names.filter(n => n !== preferred)] : ["REJECT", ...names];
+  // The visible group has one member on purpose. A url-test group returns to a
+  // manually chosen node whenever that node recovers, and Clash Verge re-applies
+  // every remembered choice on activation; with one member there is none to pin.
   const upstreamGroup = failover
-    ? {name: upstream, type: "fallback", proxies: choices, "empty-fallback": "REJECT", "default-selected": preferred,
-       url: failover.url, interval: failover.interval, timeout: failover.timeout, "max-failed-times": failover.max_failed_times, lazy: true}
+    ? {name: upstream, type: "url-test", proxies: [autoName], "empty-fallback": "REJECT", ...probe}
     : {name: upstream, type: "select", proxies: choices, "empty-fallback": "REJECT",
        "default-selected": validPreferred ? preferred : "REJECT", interval: 0, lazy: true};
-  if (providerNames.length) upstreamGroup.use = providerNames;
-  // Provider nodes in a failover group need the same probes as listed nodes.
+  const autoGroup = failover
+    ? {name: autoName, type: "url-test", hidden: true, proxies: pool, "empty-fallback": "REJECT", ...probe,
+       tolerance: failover.tolerance, "max-failed-times": failover.max_failed_times} : null;
+  if (providerNames.length) (autoGroup || upstreamGroup).use = providerNames;
+  if (autoGroup && providerNames.length) {
+    const literal = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    autoGroup["exclude-filter"] = "(?i)" + [noticePattern, ...failover.exclude_nodes.map(n => "^" + literal(n) + "$")].join("|");
+  }
+  // Provider nodes in the automatic group need the same probes as listed nodes.
   if (failover) for (const provider of Object.values(providers))
-    provider["health-check"] = {...provider["health-check"], enable: true, url: failover.url,
-      interval: failover.interval, timeout: failover.timeout, lazy: true};
+    provider["health-check"] = {...provider["health-check"], enable: true, ...probe};
+  // Subscription extras that would change routing or fetch data on their own:
+  // sniffing can rewrite a destination after the domain rules were designed.
+  for (const key of ["sniffer", "geox-url", "geo-auto-update", "geo-update-interval"]) delete config[key];
+  if (config.tun) for (const key of ["inet6-address", "inet6-route-address"]) delete config.tun[key];
   const caps = opts.verified_capabilities || {};
   const udp = caps.udp === true, literal6 = caps.literal_ipv6 === true;
   config.proxies = originalProxies;
@@ -153,6 +196,7 @@ function applyOverlay(input, options, ruleData) {
     config["proxy-groups"].push({name: terminal, type: "select", proxies: [staticName],
       "default-selected": staticName, "empty-fallback": "REJECT", "disable-udp": !udp, interval: 0, lazy: true});
   }
+  if (autoGroup) config["proxy-groups"].push(autoGroup);
   if (providerNames.length) config["proxy-providers"] = providers;
 
   const rp = "clash-static-isp-";
@@ -257,7 +301,7 @@ function applyOverlay(input, options, ruleData) {
   config.profile = {...(config.profile || {}), "store-selected": true, "store-fake-ip": true};
   config["x-clash-static-isp"] = {schema_version: 1, stage: opts.stage, upstream_group: upstream,
     exit_group: terminal, static_proxy_name: staticName, preferred_node: validPreferred ? preferred : null,
-    upstream_failover: failover, owned_groups: [...new Set([upstream, terminal])], rule_providers: ids,
+    upstream_failover: failover, owned_groups: [...new Set([upstream, terminal, ...(failover ? [autoName] : [])])], rule_providers: ids,
     approved_lan_rules: copy(approvedRules),
     approved_lan_dns_keys: Object.keys(opts.approved_lan_dns_policy || {}),
     verified_capabilities: {udp, literal_ipv6: literal6}};

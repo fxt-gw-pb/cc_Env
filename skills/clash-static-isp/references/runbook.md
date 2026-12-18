@@ -71,7 +71,21 @@ python3 "$SKILL_DIR/scripts/rules.py" fetch --cache "$RUN_DIR/rule-cache" --lock
 
 `reviewed:true` 表示执行者已经检查该订阅的原LAN规则、选择、provider和DNS，不是跳过检查的按钮。每个remote/local UID恰好一项。不得因示例数组为空就丢弃原有LAN规则；明确保留到 `approved_lan_rules`／其对应provider。专用节点DNS仅放审核后的 `approved_node_dns_policy`；审核包含 DNS 开启时的解析与实际连接，不能只检查原订阅里是否存在。若发生重连／首跳超时，运行 [node-dns.md](node-dns.md) 的原策略→精确替代→原策略复测，再将有证据的精确条目写回本地 plan。provider快照须读取本地provider缓存并核对，不能凭空填 `cached:true`。
 
-无唯一已有选择时询问用户；确实未知可设 `preferred_node:null`，此时海外拒绝，不能标网络验收完成。`upstream_failover` 可省略（默认开启，仅在首选是该订阅已列出的原节点时生效）；设 `false` 为纯手动 select；也可写对象覆盖 `url`、`interval`（30–86400 秒）、`timeout`（毫秒）、`max_failed_times`，未知字段直接拒绝。已配置的上游组优先使用其运行选择，不能仅根据GLOBAL的旧值猜测。原始节点含未知类型也保留，核心不支持时明确停止适配该项。
+手动选择的组无唯一已有选择时询问用户；确实未知可设 `preferred_node:null`，此时海外拒绝，不能标网络验收完成。链式阶段自动选节点时不需要 `preferred_node`。已配置的上游组优先使用其运行选择，不能仅根据GLOBAL的旧值猜测。原始节点含未知类型也保留，核心不支持时明确停止适配该项。
+
+`upstream_failover` 只影响链式阶段，可省略（默认自动选节点）；设 `false` 为纯手动 select；也可写对象覆盖下列字段，未知字段直接拒绝：
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `url`／`expected_status` | `http://www.gstatic.com/generate_204`／`"204"` | 探测地址和预期状态。用 HTTP 是因为每次只有约 0.4 KB，HTTPS 约 7 KB；不能指向 Claude／Anthropic |
+| `interval` | 30 秒；候选超过 60 个时 60 秒 | 每轮探测全部候选（30–86400） |
+| `timeout` | 5000 毫秒 | 单次探测超时 |
+| `max_failed_times` | 2 | 连续拨号失败几次立即重测 |
+| `tolerance` | 300 毫秒 | 别的节点快出这么多才换；太小会频繁换节点 |
+| `max_rate` | 1 | 节点名里写的流量倍率超过它就不进候选；剩下不足 5 个时不按倍率筛 |
+| `exclude_nodes` | `[]` | 完整节点名；不进自动候选，但节点定义保留，逐节点测试仍会测 |
+
+流量／到期／官网等提示类节点和指向本机的占位节点自动排除。组名可用 `group_names.auto` 改，默认 `UPSTREAM-AUTO`。
 
 ## 3. 先验证分流
 
@@ -85,7 +99,7 @@ python3 "$SKILL_DIR/scripts/verge.py" stage --root "$CLASH_DIR" --plan "$RUN_DIR
 python3 "$SKILL_DIR/scripts/verge.py" apply --stage "$RUN_DIR/stage-split" --backup "$RUN_DIR/before-split" --apply
 ```
 
-应用前需通过UI退出Clash；脚本会检查未退出就拒绝。重开后激活每份订阅，核对规则模式、TUN、生成DNS、上游组类型（自动切换为 Fallback，否则 Selector）和当前选择；系统代理可以在最终阶段关，也可在确认TUN健康后提前关。先验证国内DIRECT、Claude走首跳、首跳失败不直连。
+应用前需通过UI退出Clash；脚本会检查未退出就拒绝。退出期间 TUN 关闭，海外流量会直连：先提醒用户停掉不能直连的应用。重开后激活每份订阅，核对规则模式、TUN、生成DNS、上游组类型（自动选节点为 URLTest 且唯一成员是自动组，否则 Selector）和当前选择；系统代理可以在最终阶段关，也可在确认TUN健康后提前关。先验证国内DIRECT、Claude走首跳、首跳失败不直连。
 
 若当前机器已经完整链式配置，先审计原分流阶段，不要拆掉静态链来“重演”历史。`process-history.md` 说明历史顺序，Skill必须满足最终目标而不是强迫不必要的网络中断。
 
@@ -103,9 +117,9 @@ python3 "$SKILL_DIR/scripts/verge.py" stage --root "$CLASH_DIR" --plan "$RUN_DIR
 python3 "$SKILL_DIR/scripts/batch_verify.py" --stage "$RUN_DIR/stage-chain" --core "$MIHOMO" --interface "$PHYSICAL_INTERFACE" --expected-exit-ip "$EXPECTED_EXIT_IP" --out "$RUN_DIR/all-nodes-results"
 ```
 
-批处理按订阅和节点串行启动隔离核心；原节点、effective节点及provider快照全部纳入，`summary.json` 记录覆盖和网络结果。provider清单缺失也产生not-tested行，不能算覆盖完成。`--limit N` 可用于先小范围检查，余下节点保留not-tested，之后仍需完成全部。静态阶段没有已确认expected IP时不发起批测；分流阶段可省略但保留单项验证器的证据不足状态。详细命令见 `verification.md`。链式稳定后创建新的完整 `before-chain` 备份，再按上节apply方式安装该stage。
+批处理按订阅和节点串行启动隔离核心；原节点、effective节点及provider快照全部纳入，`summary.json` 记录覆盖和网络结果。provider清单缺失也产生not-tested行，不能算覆盖完成。`--limit N` 可用于先小范围检查，余下节点保留not-tested，之后仍需完成全部。自动选节点时单轮通过不够：至少换时段重复几轮（每轮用新的 `--out`），把多次到不了静态出口的节点写进 `exclude_nodes` 后重新生成 stage。静态阶段没有已确认expected IP时不发起批测；分流阶段可省略但保留单项验证器的证据不足状态。详细命令见 `verification.md`。链式稳定后创建新的完整 `before-chain` 备份，再按上节apply方式安装该stage。
 
-安装每份订阅的末端覆写后，客户端真实生成的配置还必须逐一激活核对。原订阅节点新增会重新被脚本纳入；新的订阅profile需要重新运行此Skill。缺少选中节点时把保存选择改为REJECT并检查core cache，不允许自动落到未知节点或DIRECT。
+安装每份订阅的末端覆写后，客户端真实生成的配置还必须逐一激活核对。原订阅节点新增会重新被脚本纳入。新导入的订阅 profile 没有这些覆写，**激活前**先重新运行此Skill补上，否则它会按机场自带的规则和出口运行；补完后把它生成的规则、DNS、TUN、静态出口与已有订阅逐项对比，只应有节点和节点专用 DNS 不同。订阅自带的 `sniffer`、`geox-url`、geo 自动更新和 TUN IPv6 地址会被去掉。手动选择的组缺少选中节点时把保存选择改为REJECT并检查core cache，不允许自动落到未知节点或DIRECT。
 
 ## 5. 网络与两段故障
 

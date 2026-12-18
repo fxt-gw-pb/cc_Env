@@ -93,17 +93,20 @@ class NodeDNSTests(unittest.TestCase):
             self.assertEqual(result["dns"]["proxy-server-nameserver-policy"]["+.example.test"], source["dns"]["proxy-server-nameserver-policy"]["+.example.test"])
             self.assertEqual(result["dns"]["proxy-server-nameserver-policy"][host], REPLACEMENT)
 
-    def test_failover_upstream_is_pinned_to_the_compared_node(self):
+    def test_automatic_upstream_is_pinned_to_the_compared_node(self):
         source = fixture()
-        source["proxy-groups"][0].update({"type": "fallback", "url": "https://probe.example.test/generate_204",
-                                          "interval": 60, "timeout": 5000, "max-failed-times": 2, "lazy": True})
+        probe = {"url": "http://probe.example.test/generate_204", "interval": 30, "timeout": 5000, "lazy": False, "empty-fallback": "REJECT"}
+        source["proxy-groups"][0] = {"name": "UP", "type": "url-test", "proxies": ["AUTO"], **probe}
+        source["proxy-groups"].append({"name": "AUTO", "type": "url-test", "hidden": True, "proxies": ["original-node"], "tolerance": 300, **probe})
         with tempfile.TemporaryDirectory() as temp:
             result, host = node_dns.prepare(source, Path(temp), args_for(Path(temp)), NAMES)
         self.assertEqual(host, "node.example.test")
         group = result["proxy-groups"][0]
         self.assertEqual((group["type"], group["proxies"], group["interval"]), ("select", ["original-node"], 0))
-        self.assertNotIn("url", group)
-        self.assertEqual(source["proxy-groups"][0]["type"], "fallback")
+        self.assertNotIn("AUTO", [g["name"] for g in result["proxy-groups"]])
+        self.assertEqual(source["proxy-groups"][0]["type"], "url-test")
+        with self.assertRaises(node_dns.DiagnosticInputError):
+            node_dns.scope_guard(source, NAMES, "STATIC")
 
     def test_comma_policy_is_normalized_equally_for_all_three_variants(self):
         source = fixture()

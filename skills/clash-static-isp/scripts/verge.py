@@ -382,7 +382,8 @@ def build_stage(root, plan_path, rules_path, folder, credentials_path=None):
             raise Refusal('Generated extension UID collides with an existing extension.')
         p.setdefault('option', {})['script'] = managed_uid
         meta = effective['x-clash-static-isp']
-        managed_selection = {meta['upstream_group']: meta.get('preferred_node') or 'REJECT'}
+        automatic = (meta.get('upstream_failover') or {}).get('auto_group')
+        managed_selection = {meta['upstream_group']: automatic or meta.get('preferred_node') or 'REJECT'}
         if meta.get('static_proxy_name'):
             managed_selection[meta['exit_group']] = meta['static_proxy_name']
         old_selections = [v for v in p.get('selected', []) or [] if v.get('name') not in managed_selection]
