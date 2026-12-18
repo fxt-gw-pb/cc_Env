@@ -96,15 +96,16 @@ class NodeDNSTests(unittest.TestCase):
     def test_automatic_upstream_is_pinned_to_the_compared_node(self):
         source = fixture()
         probe = {"url": "http://probe.example.test/generate_204", "interval": 30, "timeout": 5000, "lazy": False, "empty-fallback": "REJECT"}
-        source["proxy-groups"][0] = {"name": "UP", "type": "url-test", "proxies": ["AUTO"], **probe}
+        source["proxy-groups"][0] = {"name": "UP", "type": "fallback", "proxies": ["AUTO", "original-node"], **probe}
         source["proxy-groups"].append({"name": "AUTO", "type": "url-test", "hidden": True, "proxies": ["original-node"], "tolerance": 300, **probe})
+        source["proxy-groups"].append({"name": "WATCH", "type": "url-test", "hidden": True, "proxies": ["AUTO"], **probe})
         with tempfile.TemporaryDirectory() as temp:
             result, host = node_dns.prepare(source, Path(temp), args_for(Path(temp)), NAMES)
         self.assertEqual(host, "node.example.test")
         group = result["proxy-groups"][0]
         self.assertEqual((group["type"], group["proxies"], group["interval"]), ("select", ["original-node"], 0))
-        self.assertNotIn("AUTO", [g["name"] for g in result["proxy-groups"]])
-        self.assertEqual(source["proxy-groups"][0]["type"], "url-test")
+        self.assertFalse({"AUTO", "WATCH"} & {g["name"] for g in result["proxy-groups"]})
+        self.assertEqual(source["proxy-groups"][0]["type"], "fallback")
         with self.assertRaises(node_dns.DiagnosticInputError):
             node_dns.scope_guard(source, NAMES, "STATIC")
 

@@ -82,10 +82,10 @@ python3 "$SKILL_DIR/scripts/rules.py" fetch --cache "$RUN_DIR/rule-cache" --lock
 | `timeout` | 5000 毫秒 | 单次探测超时 |
 | `max_failed_times` | 2 | 连续拨号失败几次立即重测 |
 | `tolerance` | 300 毫秒 | 别的节点快出这么多才换；太小会频繁换节点 |
-| `max_rate` | 1 | 节点名里写的流量倍率超过它就不进候选；剩下不足 5 个时不按倍率筛 |
-| `exclude_nodes` | `[]` | 完整节点名；不进自动候选，但节点定义保留，逐节点测试仍会测 |
+| `max_rate` | 1 | 节点名里写的流量倍率超过它就不进自动候选，只能手选；剩下不足 5 个时不按倍率筛 |
+| `exclude_nodes` | `[]` | 完整节点名；不进自动候选，仍可手选，逐节点测试仍会测 |
 
-流量／到期／官网等提示类节点和指向本机的占位节点自动排除。组名可用 `group_names.auto` 改，默认 `UPSTREAM-AUTO`。
+流量／到期／官网等提示类节点和指向本机的占位节点自动排除，也不列在手选列表里。可见组完整列表每 300 秒探测一次，超过 60 个节点时每 1800 秒，因为候选外的高倍率节点探测也按倍率计流量；自动候选仍按 `interval` 探测。另有一个隐藏组每 15 秒只复查自动组，让可见组在换好节点后尽快回到自动。组名可用 `group_names.auto`、`group_names.watch` 改，默认 `UPSTREAM-AUTO`、`UPSTREAM-WATCH`。
 
 ## 3. 先验证分流
 
@@ -99,7 +99,7 @@ python3 "$SKILL_DIR/scripts/verge.py" stage --root "$CLASH_DIR" --plan "$RUN_DIR
 python3 "$SKILL_DIR/scripts/verge.py" apply --stage "$RUN_DIR/stage-split" --backup "$RUN_DIR/before-split" --apply
 ```
 
-应用前需通过UI退出Clash；脚本会检查未退出就拒绝。退出期间 TUN 关闭，海外流量会直连：先提醒用户停掉不能直连的应用。重开后激活每份订阅，核对规则模式、TUN、生成DNS、上游组类型（自动选节点为 URLTest 且唯一成员是自动组，否则 Selector）和当前选择；系统代理可以在最终阶段关，也可在确认TUN健康后提前关。先验证国内DIRECT、Claude走首跳、首跳失败不直连。
+应用前需通过UI退出Clash；脚本会检查未退出就拒绝。退出期间 TUN 关闭，海外流量会直连：先提醒用户停掉不能直连的应用。重开后激活每份订阅，核对规则模式、TUN、生成DNS、上游组类型（自动选节点为 Fallback 且第一项是自动组，否则 Selector）和当前选择；系统代理可以在最终阶段关，也可在确认TUN健康后提前关。先验证国内DIRECT、Claude走首跳、首跳失败不直连。
 
 若当前机器已经完整链式配置，先审计原分流阶段，不要拆掉静态链来“重演”历史。`process-history.md` 说明历史顺序，Skill必须满足最终目标而不是强迫不必要的网络中断。
 
