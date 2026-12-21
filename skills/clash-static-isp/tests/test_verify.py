@@ -134,6 +134,36 @@ class VerificationTests(unittest.TestCase):
         self.assertIn("domain_guard_before_cncidr", failed)
         self.assertIn("dns_direct_policy_scoped", failed)
 
+    def test_auto_lists_and_upstream_only_sites_are_audited(self):
+        auto = "AND,((RULE-SET,clash-static-isp-auto-cn),(NOT,((RULE-SET,clash-static-isp-auto-non-cn)))),DIRECT"
+        upstream_only = "AND,((NETWORK,tcp),(RULE-SET,clash-static-isp-upstream-only)),UPSTREAM-FAIL-CLOSED"
+
+        def extended():
+            config = fixture()
+            config["rules"][3:3] = [upstream_only, auto]
+            for name in ("cn", "non-cn"):
+                config["rule-providers"]["clash-static-isp-auto-" + name] = {
+                    "type": "http", "behavior": "domain", "format": "mrs", "url": "https://lists.example.test/" + name,
+                    "path": "./ruleset/" + name + ".mrs", "proxy": "STATIC-EXIT-FAIL-CLOSED"}
+            return config
+
+        def failed(config):
+            return [r["check"] for r in verify.audit_config(config, verify.names_from(config))["checks"] if r["status"] == "failed"]
+
+        self.assertEqual(failed(extended()), [])
+        config = extended()
+        config["rules"].insert(4, config["rules"].pop(1))  # Claude after the lists
+        self.assertIn("claude_before_other_lists", failed(config))
+        config = extended()
+        config["rule-providers"]["clash-static-isp-auto-cn"]["proxy"] = "DIRECT"
+        self.assertIn("auto_lists_download_through_exit", failed(config))
+        config = extended()
+        config["rules"][3] = "DOMAIN-SUFFIX,example.test,UPSTREAM-FAIL-CLOSED"  # only the reviewed rule may skip the exit
+        self.assertIn("only_terminal_rule_targets", failed(config))
+        with tempfile.TemporaryDirectory() as temp:
+            isolated = verify.isolated_config(extended(), Path(temp), "lo0", temp)
+        self.assertEqual({p["type"] for n, p in isolated["rule-providers"].items() if "-auto-" in n}, {"inline"})
+
     def test_live_ignores_only_builtin_global_direct(self):
         config = fixture()
         runtime = {"mode": "rule", "tun": config["tun"]}

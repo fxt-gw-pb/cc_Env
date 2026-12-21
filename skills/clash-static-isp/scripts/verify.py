@@ -435,17 +435,28 @@ def audit_config(config, names):
                check("domain_guard_before_cncidr", bool(domain_pos and cn_pos) and max(domain_pos) < min(cn_pos)),
                check("domestic_domain_set", any(r == "RULE-SET,clash-static-isp-domestic,DIRECT" for r in rules)),
                check("lan_preserved", any(r.startswith("RULE-SET,clash-static-isp-lan,DIRECT") for r in rules))]
+    provider = config.get("rule-providers", {})
+    auto_direct = "AND,((RULE-SET,clash-static-isp-auto-cn),(NOT,((RULE-SET,clash-static-isp-auto-non-cn)))),DIRECT"
+    upstream_only = "AND,((NETWORK,tcp),(RULE-SET,clash-static-isp-upstream-only))," + upstream
+    # Claude must be decided before any list that could send it elsewhere.
+    claude_pos = [i for i, r in enumerate(rules) if r in ("RULE-SET,clash-static-isp-claude," + exit_group, "DOMAIN-SUFFIX,claude.ai," + exit_group)]
+    list_pos = [i for i, r in enumerate(rules) if r in ("RULE-SET,clash-static-isp-domestic,DIRECT", auto_direct, upstream_only)]
+    checks.append(check("claude_before_other_lists", bool(claude_pos) and (not list_pos or min(claude_pos) < min(list_pos))))
+    if auto_direct in rules:
+        checks.append(check("auto_lists_download_through_exit", all(
+            provider.get("clash-static-isp-auto-" + name, {}).get("proxy") == exit_group
+            and str(provider.get("clash-static-isp-auto-" + name, {}).get("url", "")).startswith("https://") for name in ("cn", "non-cn"))))
     approved_lan = set(config.get("x-clash-static-isp", {}).get("approved_lan_rules", []))
     direct_allowlist = {"RULE-SET,clash-static-isp-private,DIRECT", "RULE-SET,clash-static-isp-lan,DIRECT,no-resolve",
-                        "RULE-SET,clash-static-isp-domestic,DIRECT", "RULE-SET,clash-static-isp-cncidr,DIRECT,no-resolve"} | approved_lan
+                        "RULE-SET,clash-static-isp-domestic,DIRECT", "RULE-SET,clash-static-isp-cncidr,DIRECT,no-resolve", auto_direct} | approved_lan
     direct_rules = [r for r in rules if r.split(",")[-1] == "DIRECT" or r.endswith(",DIRECT,no-resolve")]
     broad_direct = any(r.startswith(("MATCH,", "DOMAIN-REGEX,", "NETWORK,")) or
                        (r.startswith(("IP-CIDR,", "IP-CIDR6,")) and r.split(",")[1].endswith("/0")) for r in direct_rules)
     checks += [check("no_early_match", all(not r.startswith("MATCH,") for r in rules[:-1])),
                check("direct_rules_allowlisted", not broad_direct and all(r in direct_allowlist for r in direct_rules)),
                check("domain_guard_single", len(domain_pos) == 1),
-               check("only_terminal_rule_targets", all((r.split(",")[-2] if r.endswith(",no-resolve") else r.split(",")[-1]) in ("DIRECT", "REJECT", "REJECT-DROP", exit_group) for r in rules))]
-    provider = config.get("rule-providers", {})
+               check("only_terminal_rule_targets", all((r.split(",")[-2] if r.endswith(",no-resolve") else r.split(",")[-1]) in ("DIRECT", "REJECT", "REJECT-DROP", exit_group)
+                                                   or (chain and r == upstream_only) for r in rules))]
     domestic = set(provider.get("clash-static-isp-domestic", {}).get("payload", []))
     private = set(provider.get("clash-static-isp-private", {}).get("payload", []))
     safe_direct_keys = domestic | private
@@ -636,7 +647,7 @@ def isolated_config(source, folder, interface, asset_base):
     value.setdefault("dns", {})["listen"] = "127.0.0.1:0"
     value["profile"] = {"store-selected": False, "store-fake-ip": False}
     for kind in ("rule-providers", "proxy-providers"):
-        for index, provider in enumerate(value.get(kind, {}).values()):
+        for index, (name, provider) in enumerate(list(value.get(kind, {}).items())):
             old = provider.get("path")
             if not old:
                 continue
@@ -649,6 +660,10 @@ def isolated_config(source, folder, interface, asset_base):
                 new.chmod(0o600)
             elif provider.get("type") == "file":
                 raise ValueError("A file provider cache is missing; prepare rule assets before isolated tests")
+            elif kind == "rule-providers" and name.startswith("clash-static-isp-auto-"):
+                # Do not download the lists again for every tested node.
+                value[kind][name] = {"type": "inline", "behavior": "domain", "payload": ["+.invalid"]}
+                continue
             provider["path"] = str(new)
     return value
 
