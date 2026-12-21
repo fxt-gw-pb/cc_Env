@@ -18,6 +18,13 @@ function applyOverlay(input, options, ruleData) {
   for (const value of ruleData.cncidr)
     if (typeof value !== "string" || !/^[a-fA-F0-9:.]+\/\d+$/.test(value)) fail("invalid IP payload");
 
+  // Claude/Anthropic domains. Matched before every domestic list, so no list
+  // update can ever send them DIRECT or around the static exit.
+  const protectedDomains = ["anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com", "claudemcpclient.com",
+    "claudemcpcontent.com", "claude.site", "claude.app", "claude.dev", "claude.new", "clau.de", "anthropic.team", "ant.dev",
+    "antspace.dev", "claudeacademy.com", "claudepages.dev", "claudestudio.com"];
+  const under = (host, domain) => host === domain || host.endsWith("." + domain);
+
   const old = config["x-clash-static-isp"];
   if (old && old.schema_version !== 1) fail("unsupported prior overlay metadata");
   const upstream = token(opts.group_names?.upstream || "UPSTREAM-FAIL-CLOSED", "upstream group");
@@ -121,15 +128,19 @@ function applyOverlay(input, options, ruleData) {
     };
     // Plain HTTP on purpose: about 0.4 KB per probe instead of about 7 KB for
     // HTTPS, which is what makes frequent probing of every candidate affordable.
-    const url = failoverOption.url === undefined ? "http://www.gstatic.com/generate_204" : failoverOption.url;
+    // The target must be a single-region host near the static exit. An anycast
+    // host such as gstatic only measures the way to the node's nearest edge and
+    // can rank a node first that never reaches the exit. The core probes with
+    // HEAD: the target has to answer HEAD, not just GET.
+    const url = failoverOption.url === undefined ? "http://ec2.us-west-1.amazonaws.com/ping" : failoverOption.url;
     if (typeof url !== "string" || !/^https?:\/\/[^\s#,]+$/.test(url)) fail("invalid upstream_failover url");
     // Probes leave from every candidate node directly, not via the static exit:
     // never aim them at the protected service itself.
     const authority = url.replace(/^https?:\/\//, "").split(/[/?]/)[0];
     if (authority.includes("@")) fail("invalid upstream_failover url");
     const probeHost = authority.replace(/:\d+$/, "").replace(/\.$/, "").toLowerCase();
-    if (/(^|\.)(claude\.ai|anthropic\.com)$/.test(probeHost)) fail("upstream_failover url must not probe a protected service");
-    const expected = failoverOption.expected_status === undefined ? "204" : failoverOption.expected_status;
+    if (protectedDomains.some(domain => under(probeHost, domain))) fail("upstream_failover url must not probe a protected service");
+    const expected = failoverOption.expected_status === undefined ? (failoverOption.url === undefined ? "200" : "204") : failoverOption.expected_status;
     if (typeof expected !== "string" || !/^\d{3}(-\d{3})?$/.test(expected)) fail("invalid upstream_failover expected_status");
     const maxRate = failoverOption.max_rate === undefined ? 1 : failoverOption.max_rate;
     if (typeof maxRate !== "number" || !(maxRate > 0)) fail("invalid upstream_failover max_rate");
@@ -149,7 +160,10 @@ function applyOverlay(input, options, ruleData) {
       };
       const usable = realNodes.filter(p => !notice.test(p.name) && !placeholder(p) && !skipped.has(p.name)).map(p => p.name);
       const cheap = usable.filter(n => rate(n) <= maxRate);
-      pool = cheap.length >= 5 ? cheap : usable;
+      // If the probe target itself is down, the core falls back to the first
+      // member: list the regions that usually reach a US exit best first.
+      const nearUS = n => ["美国", "日本", "🇺🇸", "🇯🇵"].some(k => n.includes(k)) ? 0 : 1;
+      pool = [...(cheap.length >= 5 ? cheap : usable)].sort((a, b) => nearUS(a) - nearUS(b));
       // Each probe tests every candidate node: probe large pools less often.
       const nodeCount = new Set([...pool, ...providerNodeNames]).size;
       settings.interval = requestedInterval ?? (nodeCount > 60 ? 60 : 30);
@@ -200,7 +214,28 @@ function applyOverlay(input, options, ruleData) {
   if (providerNames.length) config["proxy-providers"] = providers;
 
   const rp = "clash-static-isp-";
-  const ids = {private: rp + "private", lan: rp + "lan", domestic: rp + "domestic", exceptions: rp + "exceptions", cncidr: rp + "cncidr"};
+  const ids = {private: rp + "private", lan: rp + "lan", domestic: rp + "domestic", exceptions: rp + "exceptions", cncidr: rp + "cncidr",
+    claude: rp + "claude", upstreamOnly: rp + "upstream-only", autoCN: rp + "auto-cn", autoNonCN: rp + "auto-non-cn"};
+  if (opts.auto_lists !== undefined && typeof opts.auto_lists !== "boolean") fail("auto_lists must be true or false");
+  const autoLists = opts.auto_lists === true;
+  // Sites that leave from the airport node instead of the static exit: sites the
+  // exit provider blocks, or large downloads that need no fixed address.
+  const upstreamOnly = opts.upstream_only_rules === undefined ? [] : opts.upstream_only_rules;
+  if (!Array.isArray(upstreamOnly)) fail("upstream_only_rules must be an array");
+  for (const rule of upstreamOnly) {
+    if (typeof rule !== "string" || !/^(DOMAIN|DOMAIN-SUFFIX|DOMAIN-REGEX),[^,\s]+$/.test(rule))
+      fail("upstream_only_rules accepts only DOMAIN, DOMAIN-SUFFIX and DOMAIN-REGEX without commas");
+    const [kind, value] = rule.split(",");
+    let regex = null;
+    if (kind === "DOMAIN-REGEX") { try { regex = new RegExp(value, "i"); } catch { fail("invalid upstream_only_rules expression"); } }
+    const hits = host => regex ? regex.test(host) : kind === "DOMAIN" ? host === value.toLowerCase() : under(host, value.toLowerCase());
+    if (protectedDomains.some(domain => hits(domain) || hits("api." + domain) || under(value.toLowerCase(), domain)))
+      fail("upstream_only_rules must not cover a protected service");
+    if (["com", "net", "org", "io", "ai"].some(tld => hits("unlisted-site." + tld) || hits("www.unlisted-site." + tld)))
+      fail("upstream_only_rules is too broad");
+  }
+  // Without a static exit everything already leaves from the node.
+  const useUpstreamOnly = upstreamOnly.length > 0 && opts.stage === "static-chain";
   const privateDomains = ["+.lan", "+.local", "+.localhost", "+.localdomain", "+.home.arpa"];
   const privateCIDRs = ["10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
     "192.168.0.0/16", "224.0.0.0/4", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"];
@@ -214,7 +249,14 @@ function applyOverlay(input, options, ruleData) {
     [ids.lan]: {type: "inline", behavior: "ipcidr", payload: privateCIDRs},
     [ids.domestic]: {type: "inline", behavior: "domain", payload: copy(ruleData.domestic_domains)},
     [ids.exceptions]: {type: "inline", behavior: "domain", payload: [...new Set(["+.claude.ai", ...ruleData.overseas_exceptions])]},
+    [ids.claude]: {type: "inline", behavior: "domain", payload: protectedDomains.map(domain => "+." + domain)},
     [ids.cncidr]: {type: "inline", behavior: "ipcidr", payload: copy(ruleData.cncidr)}};
+  if (useUpstreamOnly) config["rule-providers"][ids.upstreamOnly] = {type: "inline", behavior: "classical", payload: copy(upstreamOnly)};
+  // Refreshed daily by the core through the exit. Until the first download the
+  // sets are empty and the pinned inline list above keeps working on its own.
+  if (autoLists) for (const [id, file] of [[ids.autoCN, "cn"], [ids.autoNonCN, "geolocation-!cn"]])
+    config["rule-providers"][id] = {type: "http", behavior: "domain", format: "mrs", interval: 86400, proxy: terminal,
+      url: "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/meta/geo/geosite/" + file + ".mrs", path: "./ruleset/" + id + ".mrs"};
   const approvedRules = opts.approved_lan_rules || [];
   if (!Array.isArray(approvedRules)) fail("approved_lan_rules must be an array");
   for (const rule of approvedRules) {
@@ -222,9 +264,13 @@ function applyOverlay(input, options, ruleData) {
       fail("approved LAN rules must be explicit DIRECT domain, private GEOIP, IP or provider rules");
     if (rule.startsWith("RULE-SET,") && !config["rule-providers"][rule.split(",")[1]]) fail("approved LAN provider is missing");
     if (/^IP-CIDR6?,/.test(rule) && !rule.endsWith(",no-resolve")) fail("approved LAN IP rules must include no-resolve");
+    // These rules come first, so they must not reach a protected domain.
+    const [kind, value] = rule.toLowerCase().split(",");
+    if (/^domain/.test(kind) && protectedDomains.some(domain => under(value, domain) || (kind === "domain-suffix" && under(domain, value))))
+      fail("approved LAN rules must not cover a protected service");
   }
   const flow = ["RULE-SET," + ids.private + ",DIRECT", "RULE-SET," + ids.lan + ",DIRECT,no-resolve", ...approvedRules];
-  const domainOverseas = ["DOMAIN-SUFFIX,claude.ai", "RULE-SET," + ids.exceptions];
+  const domainOverseas = ["RULE-SET," + ids.claude, "RULE-SET," + ids.exceptions];
   const unknownNetwork = "NOT,((OR,((NETWORK,tcp),(NETWORK,udp))))";
   for (const match of domainOverseas) {
     flow.push("AND,((" + unknownNetwork + "),(" + match + ")),REJECT");
@@ -235,6 +281,11 @@ function applyOverlay(input, options, ruleData) {
     if (udp) flow.push("AND,((NETWORK,udp),(" + match + ")),REJECT");
   }
   flow.push("RULE-SET," + ids.domestic + ",DIRECT");
+  // UDP is rejected here so that it cannot take the other route.
+  if (useUpstreamOnly) flow.push("AND,((NETWORK,udp),(RULE-SET," + ids.upstreamOnly + ")),REJECT",
+    "AND,((NETWORK,tcp),(RULE-SET," + ids.upstreamOnly + "))," + upstream);
+  // A domain that is on both lists counts as overseas.
+  if (autoLists) flow.push("AND,((RULE-SET," + ids.autoCN + "),(NOT,((RULE-SET," + ids.autoNonCN + ")))),DIRECT");
   flow.push("AND,((" + unknownNetwork + "),(DOMAIN-REGEX,.)),REJECT");
   if (!udp) flow.push("AND,((NETWORK,udp),(DOMAIN-REGEX,.)),REJECT");
   flow.push("DOMAIN-REGEX,.," + terminal);
@@ -275,12 +326,13 @@ function applyOverlay(input, options, ruleData) {
     }
   }
   const policy = {};
-  const exceptional = ["+.claude.ai", ...ruleData.overseas_exceptions];
+  const protectedKeys = protectedDomains.map(domain => "+." + domain);
+  const exceptional = [...protectedKeys, ...ruleData.overseas_exceptions];
   const exceptionCovers = value => exceptional.some(exception => exception.startsWith("+.")
     ? value.replace(/^\+\./, "") === exception.slice(2) || value.replace(/^\+\./, "").endsWith("." + exception.slice(2))
     : value === exception);
   for (const domain of ruleData.domestic_domains) if (!exceptionCovers(domain)) policy[domain] = domesticDNS;
-  for (const domain of [...ruleData.overseas_exceptions, "+.claude.ai"]) policy[domain] = overseasDNS;
+  for (const domain of [...ruleData.overseas_exceptions, ...protectedKeys]) policy[domain] = overseasDNS;
   for (const domain of privateDomains) policy[domain] = domesticDNS;
   for (const rule of approvedRules) {
     const [kind, value] = rule.split(",");
@@ -302,7 +354,7 @@ function applyOverlay(input, options, ruleData) {
   config["x-clash-static-isp"] = {schema_version: 1, stage: opts.stage, upstream_group: upstream,
     exit_group: terminal, static_proxy_name: staticName, preferred_node: validPreferred ? preferred : null,
     upstream_failover: failover, owned_groups: [...new Set([upstream, terminal, ...(failover ? [autoName] : [])])], rule_providers: ids,
-    approved_lan_rules: copy(approvedRules),
+    approved_lan_rules: copy(approvedRules), auto_lists: autoLists, upstream_only_rules: useUpstreamOnly ? copy(upstreamOnly) : [],
     approved_lan_dns_keys: Object.keys(opts.approved_lan_dns_policy || {}),
     verified_capabilities: {udp, literal_ipv6: literal6}};
   return config;

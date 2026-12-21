@@ -55,7 +55,9 @@ function match(parts, packet, config) {
   if (kind === 'IP-CIDR' || kind === 'IP-CIDR6') return inCIDR(packet.ip, value);
   if (kind === 'RULE-SET') {
     const provider = config['rule-providers'][value];
-    return provider.payload.some(item => provider.behavior === 'domain' ? domainMatch(packet.host || '', item) : inCIDR(packet.ip, item));
+    if (provider.behavior === 'classical') return provider.payload.some(item => match(splitTop(item), packet, config));
+    // An HTTP list without a payload is one that has not been downloaded yet.
+    return (provider.payload || []).some(item => provider.behavior === 'domain' ? domainMatch(packet.host || '', item) : inCIDR(packet.ip, item));
   }
   throw new Error('Test evaluator does not support rule type: ' + kind);
 }
@@ -106,7 +108,7 @@ test('automatic selection: one-member visible group over a hidden sticky pool of
   assert.deepEqual([auto.type, auto.hidden, auto.proxies], ['url-test', true, ['A', 'Unknown']]);
   assert.deepEqual([auto.tolerance, auto['max-failed-times']], [300, 2]);
   for (const g of [up, auto]) assert.deepEqual([g.url, g['expected-status'], g.interval, g.timeout, g.lazy, g['empty-fallback']],
-    ['http://www.gstatic.com/generate_204', '204', 30, 5000, false, 'REJECT']);
+    ['http://ec2.us-west-1.amazonaws.com/ping', '200', 30, 5000, false, 'REJECT']);
   for (const unsafe of ['DIRECT', 'REJECT', 'REJECT-DROP', 'COMPATIBLE', 'PASS']) assert.equal(auto.proxies.includes(unsafe), false);
   assert.equal(output.proxies.at(-1)['dialer-proxy'], 'UPSTREAM-FAIL-CLOSED');
   assert.deepEqual([output['proxy-groups'][1].type, output['proxy-groups'][1].proxies], ['select', ['STATIC-ISP']]);
@@ -150,7 +152,7 @@ test('automatic selection can be disabled or tuned; malformed settings stop rend
                      {exclude_nodes: 'A'}, {exclude_nodes: [1]}, {expected_status: 204}, {url: 'ftp://probe.example.invalid'},
                      {url: 'https://probe.example.invalid/#x'}, {intervl: 60}, 'yes', [],
                      {url: 'https://claude.ai/'}, {url: 'https://API.Anthropic.com:443/v1'}, {url: 'https://claude.ai./'},
-                     {url: 'https://user@claude.ai/'}, {enabled: 'no'}])
+                     {url: 'https://user@claude.ai/'}, {url: 'https://platform.claude.com/'}, {enabled: 'no'}])
     assert.throws(() => applyOverlay(source(), options({upstream_failover: bad}), RULES), /upstream_failover/, JSON.stringify(bad));
   assert.throws(() => applyOverlay(source(), options({group_names: {auto: 'STATIC-ISP'}}), RULES), /collide/);
 });
@@ -169,8 +171,8 @@ test('provider nodes join the automatic pool with the same probes and filters', 
   assert.deepEqual([up.use, auto.use, auto.proxies], [undefined, ['pool'], ['A']]);
   const filter = new RegExp(auto['exclude-filter'].replace('(?i)', ''), 'i');
   assert.deepEqual(['P', 'P (x)', '套餐到期：2030-01-01'].map(n => filter.test(n)), [false, true, true]);
-  assert.deepEqual(output['proxy-providers'].pool['health-check'], {enable: true, url: 'http://www.gstatic.com/generate_204',
-    interval: 30, 'expected-status': '204', timeout: 5000, lazy: false});
+  assert.deepEqual(output['proxy-providers'].pool['health-check'], {enable: true, url: 'http://ec2.us-west-1.amazonaws.com/ping',
+    interval: 30, 'expected-status': '200', timeout: 5000, lazy: false});
   const off = applyOverlay(input, manual(), RULES);
   assert.deepEqual([off['proxy-groups'][0].use, off['proxy-providers'].pool['health-check'].enable], [['pool'], false]);
 });
@@ -398,4 +400,71 @@ test('prior scripts fail explicitly and VM exposes no filesystem/process/network
   for (const reference of ['process', 'require', 'fetch'])
     assert.throws(() => render(source(), options(), RULES, [`function main(c){${reference}('x');return c}`]), /Prior script 1 failed/);
   assert.throws(() => render(source(), options(), RULES, ['function main(){return Promise.resolve({})}']), /Prior script 1 failed/);
+});
+
+const EXIT = 'STATIC-EXIT-FAIL-CLOSED', UPSTREAM = 'UPSTREAM-FAIL-CLOSED';
+const loadLists = (config, cn, nonCN) => {
+  config['rule-providers']['clash-static-isp-auto-cn'].payload = cn;
+  config['rule-providers']['clash-static-isp-auto-non-cn'].payload = nonCN;
+  return config;
+};
+
+test('Claude domains stay on the static exit whatever the lists say', () => {
+  const claude = ['claude.ai', 'api.anthropic.com', 'platform.claude.com', 'x.claudeusercontent.com'];
+  const poisoned = {...RULES, domestic_domains: ['+.cn', '+.anthropic.com', '+.claude.com', '+.claudeusercontent.com', 'claude.ai']};
+  const config = loadLists(applyOverlay(source(), options({auto_lists: true}), poisoned), claude.map(d => '+.' + d), []);
+  for (const host of claude) {
+    assert.equal(route(config, {network: 'tcp', host, ip: '203.0.113.8'}), EXIT, host);
+    assert.equal(route(config, {network: 'udp', host, ip: '203.0.113.8'}, false), 'REJECT', host);
+  }
+  for (const rule of ['DOMAIN-SUFFIX,anthropic.com,DIRECT', 'DOMAIN,API.Anthropic.com,DIRECT', 'DOMAIN-SUFFIX,com,DIRECT'])
+    assert.throws(() => applyOverlay(source(), options({approved_lan_rules: [rule]}), RULES), /approved LAN rules must not cover/, rule);
+  for (const key of ['+.anthropic.com', '+.claude.com', '+.claude.ai'])
+    assert.ok(config.dns['nameserver-policy'][key].every(x => x.endsWith('#' + EXIT)), key);
+});
+
+test('automatic lists are opt-in, download through the exit and lose to the overseas list', () => {
+  const off = applyOverlay(source(), options(), RULES);
+  assert.equal(Object.values(off['rule-providers']).some(p => p.type === 'http'), false);
+  assert.equal(off.rules.some(r => r.includes('auto-cn')), false);
+  const config = applyOverlay(source(), options({auto_lists: true}), RULES);
+  for (const id of ['clash-static-isp-auto-cn', 'clash-static-isp-auto-non-cn']) {
+    const p = config['rule-providers'][id];
+    assert.deepEqual([p.type, p.format, p.proxy, p.interval], ['http', 'mrs', EXIT, 86400]);
+  }
+  // Before the first download only the pinned list decides.
+  assert.equal(route(config, {network: 'tcp', host: 'new-shop.test'}), EXIT);
+  assert.equal(route(config, {network: 'tcp', host: 'site.cn'}), 'DIRECT');
+  loadLists(config, ['+.new-shop.test', '+.journal.test'], ['+.journal.test']);
+  assert.equal(route(config, {network: 'tcp', host: 'img.new-shop.test'}), 'DIRECT');
+  assert.equal(route(config, {network: 'tcp', host: 'www.journal.test'}), EXIT);
+  assert.equal(route(config, {network: 'tcp', host: 'foreign.test', ip: '203.0.113.8'}), EXIT);
+  assert.throws(() => applyOverlay(source(), options({auto_lists: 'yes'}), RULES), /auto_lists/);
+});
+
+test('upstream-only sites skip the static exit but never go direct', () => {
+  const rules = ['DOMAIN-REGEX,(^|\\.)gov$', 'DOMAIN-REGEX,\\.(gov|go)\\.[a-z]{2}$', 'DOMAIN,files.example.test'];
+  const config = applyOverlay(source(), options({upstream_only_rules: rules}), RULES);
+  for (const host of ['pubmed.ncbi.nlm.nih.gov', 'www.stat.go.jp', 'files.example.test']) {
+    assert.equal(route(config, {network: 'tcp', host}), UPSTREAM, host);
+    assert.equal(route(config, {network: 'udp', host}, false), 'REJECT', host);
+  }
+  // Domestic sites are decided first; other hosts keep the static exit.
+  assert.equal(route(config, {network: 'tcp', host: 'www.gov.cn'}), 'DIRECT');
+  for (const host of ['www.example.test', 'claude.ai', 'gov.example.test']) assert.equal(route(config, {network: 'tcp', host}), EXIT, host);
+  // Verified UDP must not take the other route for these sites either.
+  const udp = applyOverlay(source(), options({upstream_only_rules: rules, verified_capabilities: {udp: true}}), RULES);
+  assert.equal(route(udp, {network: 'udp', host: 'files.example.test'}), 'REJECT');
+  // In the split stage there is no static exit to skip.
+  const split = applyOverlay(source(), options({stage: 'split', upstream_only_rules: rules}), RULES);
+  assert.equal(split.rules.some(r => r.includes('upstream-only')), false);
+  for (const bad of ['DOMAIN,x.test', ['MATCH'], ['DOMAIN-SUFFIX,com'], ['DOMAIN-REGEX,.'], ['DOMAIN-REGEX,('], ['DOMAIN-SUFFIX,claude.ai'],
+                     ['DOMAIN,files.claude.com'], ['DOMAIN-REGEX,anthropic'], ['DOMAIN-SUFFIX,x.test,DIRECT'], ['IP-CIDR,192.0.2.0/24'], [1]])
+    assert.throws(() => applyOverlay(source(), options({upstream_only_rules: bad}), RULES), /upstream_only_rules/, JSON.stringify(bad));
+});
+
+test('nodes likely to be near a US exit lead the pool, otherwise keeping their order', () => {
+  const names = ['新加坡 1', '日本 1', '香港 1', '美国 1', '韩国 1'];
+  const output = applyOverlay({proxies: names.map(node)}, options(), RULES);
+  assert.deepEqual(group(output, 'UPSTREAM-AUTO').proxies, ['日本 1', '美国 1', '新加坡 1', '香港 1', '韩国 1']);
 });
