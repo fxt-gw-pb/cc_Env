@@ -27,16 +27,17 @@ def fixture():
         "dns": {"enable": True, "enhanced-mode": "fake-ip", "respect-rules": True,
                 "nameserver": ["https://1.1.1.1/dns-query#STATIC-EXIT-FAIL-CLOSED"],
                 "nameserver-policy": {"+.example.cn": ["https://223.5.5.5/dns-query#DIRECT"],
-                                      "+.claude.ai": ["https://1.1.1.1/dns-query#STATIC-EXIT-FAIL-CLOSED"]}},
+                                      **{"+." + domain: ["https://1.1.1.1/dns-query#STATIC-EXIT-FAIL-CLOSED"] for domain in verify.protected_domains()}}},
         "proxies": [{"name": "node original", "type": "socks5", "server": "192.0.2.1", "port": 10000},
                     {"name": "STATIC-ISP", "type": "socks5", "server": "198.51.100.1", "port": 443,
                      "username": "fixture-user", "password": "fixture-secret", "udp": False,
                      "dialer-proxy": "UPSTREAM-FAIL-CLOSED"}],
         "proxy-groups": [{"name": "UPSTREAM-FAIL-CLOSED", "type": "select", "proxies": ["node original"], "empty-fallback": "REJECT"},
                          {"name": "STATIC-EXIT-FAIL-CLOSED", "type": "select", "proxies": ["STATIC-ISP"], "empty-fallback": "REJECT"}],
-        "rule-providers": {"clash-static-isp-domestic": {"payload": ["+.example.cn"]},
+        "rule-providers": {"clash-static-isp-claude": {"payload": ["+." + domain for domain in verify.protected_domains()]},
+                           "clash-static-isp-domestic": {"payload": ["+.example.cn"]},
                            "clash-static-isp-private": {"payload": ["+.local"]}},
-        "rules": ["RULE-SET,clash-static-isp-lan,DIRECT,no-resolve", "DOMAIN-SUFFIX,claude.ai,STATIC-EXIT-FAIL-CLOSED",
+        "rules": ["RULE-SET,clash-static-isp-lan,DIRECT,no-resolve", "RULE-SET,clash-static-isp-claude,STATIC-EXIT-FAIL-CLOSED",
                   "RULE-SET,clash-static-isp-domestic,DIRECT", "DOMAIN-REGEX,.,STATIC-EXIT-FAIL-CLOSED",
                   "RULE-SET,clash-static-isp-cncidr,DIRECT,no-resolve", "IP-CIDR6,::/0,REJECT,no-resolve",
                   "NETWORK,udp,REJECT", "MATCH,STATIC-EXIT-FAIL-CLOSED"],
@@ -136,6 +137,47 @@ class VerificationTests(unittest.TestCase):
         failed = [r["check"] for r in verify.audit_config(config, verify.names_from(config))["checks"] if r["status"] == "failed"]
         self.assertIn("domain_guard_before_cncidr", failed)
         self.assertIn("dns_direct_policy_scoped", failed)
+
+    def test_auto_lists_and_upstream_only_sites_are_audited(self):
+        auto = "AND,((RULE-SET,clash-static-isp-auto-cn),(NOT,((RULE-SET,clash-static-isp-auto-non-cn)))),DIRECT"
+        upstream_only = "AND,((NETWORK,tcp),(RULE-SET,clash-static-isp-upstream-only)),UPSTREAM-FAIL-CLOSED"
+
+        def extended():
+            config = fixture()
+            config["rules"][3:3] = [upstream_only, auto]
+            for name in ("cn", "non-cn"):
+                config["rule-providers"]["clash-static-isp-auto-" + name] = {
+                    "type": "http", "behavior": "domain", "format": "mrs", "url": "https://lists.example.test/" + name,
+                    "path": "./ruleset/" + name + ".mrs", "proxy": "STATIC-EXIT-FAIL-CLOSED"}
+            return config
+
+        def failed(config):
+            return [r["check"] for r in verify.audit_config(config, verify.names_from(config))["checks"] if r["status"] == "failed"]
+
+        self.assertEqual(failed(extended()), [])
+        config = extended()
+        config["rules"].insert(4, config["rules"].pop(1))  # Claude after the lists
+        self.assertIn("claude_before_other_lists", failed(config))
+        # The old rule covers claude.ai only: a domestic list could still take the API.
+        config = extended()
+        config["rules"][1] = "DOMAIN-SUFFIX,claude.ai,STATIC-EXIT-FAIL-CLOSED"
+        config["rule-providers"]["clash-static-isp-domestic"]["payload"].append("+.anthropic.com")
+        self.assertIn("claude_before_other_lists", failed(config))
+        config = extended()
+        config["rule-providers"]["clash-static-isp-claude"]["payload"].remove("+.anthropic.com")
+        self.assertIn("claude_domains_covered", failed(config))
+        config = extended()
+        config["dns"]["nameserver-policy"]["+.anthropic.com"] = ["https://223.5.5.5/dns-query#DIRECT"]
+        self.assertIn("claude_dns_uses_exit", failed(config))
+        config = extended()
+        config["rule-providers"]["clash-static-isp-auto-cn"]["proxy"] = "DIRECT"
+        self.assertIn("auto_lists_download_through_exit", failed(config))
+        config = extended()
+        config["rules"][3] = "DOMAIN-SUFFIX,example.test,UPSTREAM-FAIL-CLOSED"  # only the reviewed rule may skip the exit
+        self.assertIn("only_terminal_rule_targets", failed(config))
+        with tempfile.TemporaryDirectory() as temp:
+            isolated = verify.isolated_config(extended(), Path(temp), "lo0", temp)
+        self.assertEqual({p["type"] for n, p in isolated["rule-providers"].items() if "-auto-" in n}, {"inline"})
 
     def test_live_ignores_only_builtin_global_direct(self):
         config = fixture()

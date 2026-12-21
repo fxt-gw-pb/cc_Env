@@ -77,7 +77,7 @@ python3 "$SKILL_DIR/scripts/rules.py" fetch --cache "$RUN_DIR/rule-cache" --lock
 
 | 字段 | 默认 | 含义 |
 |---|---|---|
-| `url`／`expected_status` | `http://www.gstatic.com/generate_204`／`"204"` | 探测地址和预期状态。用 HTTP 是因为每次只有约 0.4 KB，HTTPS 约 7 KB；不能指向 Claude／Anthropic |
+| `url`／`expected_status` | `http://ec2.us-west-1.amazonaws.com/ping`／`"200"`（自定义 `url` 时默认 `"204"`） | 探测地址和预期状态，见下。用 HTTP 是因为每次只有约 0.4 KB，HTTPS 约 7 KB；不能指向 Claude／Anthropic |
 | `interval` | 30 秒；候选超过 60 个时 60 秒 | 每轮探测全部候选（30–86400） |
 | `timeout` | 5000 毫秒 | 单次探测超时 |
 | `max_failed_times` | 2 | 连续拨号失败几次立即重测 |
@@ -85,7 +85,32 @@ python3 "$SKILL_DIR/scripts/rules.py" fetch --cache "$RUN_DIR/rule-cache" --lock
 | `max_rate` | 1 | 节点名里写的流量倍率超过它就不进自动候选，只能手选；剩下不足 5 个时不按倍率筛 |
 | `exclude_nodes` | `[]` | 完整节点名；不进自动候选，仍可手选，逐节点测试仍会测 |
 
-流量／到期／官网等提示类节点和指向本机的占位节点自动排除，也不列在手选列表里。可见组完整列表每 300 秒探测一次，超过 60 个节点时每 1800 秒，因为候选外的高倍率节点探测也按倍率计流量；自动候选仍按 `interval` 探测。另有一个隐藏组每 15 秒只复查自动组，让可见组在换好节点后尽快回到自动。组名可用 `group_names.auto`、`group_names.watch` 改，默认 `UPSTREAM-AUTO`、`UPSTREAM-WATCH`。
+**探测地址要选离静态出口近的单一地区主机。** 默认值适合出口在美国西部的情况；出口在别处时换成对应 AWS 地区，如 `ec2.us-east-1`、`ec2.ap-northeast-1`。不要用 `gstatic` 这类全球就近接入的地址：它只测到离节点最近的机房。一次实测（20 个左右节点）中，它与经静态出口访问 Claude 的往返时间几乎无关（秩相关约 0.1，美国西部主机约 0.9），还把一个 60 次里 57 次连不上 Claude 的节点排在最快。核心用 HEAD 请求探测，换地址前先用 `curl -I` 经节点确认返回预期状态；只应答 GET 的地址会让全部节点被判失效。
+
+流量／到期／官网等提示类节点和指向本机的占位节点自动排除，也不列在手选列表里。名称含美国、日本的节点排在前面，探测地址本身故障时核心会用自动组的第一个。可见组完整列表每 300 秒探测一次，超过 60 个节点时每 1800 秒，因为候选外的高倍率节点探测也按倍率计流量；自动候选仍按 `interval` 探测。另有一个隐藏组每 15 秒只复查自动组，让可见组在换好节点后尽快回到自动。组名可用 `group_names.auto`、`group_names.watch` 改，默认 `UPSTREAM-AUTO`、`UPSTREAM-WATCH`。
+
+另有两个可选项，与 `preferred_node` 同级：
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| `auto_lists` | `false` | 设 `true` 后增加每天自动更新的国内／海外大名单，取舍见 [routing.md](routing.md) |
+| `upstream_only_rules` | `[]` | 只走原节点、不经过静态出口的站点，只在链式阶段生效 |
+
+`upstream_only_rules` 有两种用途。一是静态 ISP 服务商屏蔽的站点：表现为 TLS 握手即断，而同一节点不经静态出口却正常；有的服务商会屏蔽各国政府网站（包括 PubMed／NCBI）。二是不用登录的大文件下载站，静态出口带宽往往远低于机场节点。先经两条路径各测一次再写，例如：
+
+```json
+"upstream_only_rules": [
+  "DOMAIN-REGEX,(^|\\.)gov$",
+  "DOMAIN-REGEX,\\.(gov|govt|gouv|gob|go)\\.[a-z]{2}$",
+  "DOMAIN,download.pytorch.org",
+  "DOMAIN,download-r2.pytorch.org",
+  "DOMAIN,repo.anaconda.com",
+  "DOMAIN,conda.anaconda.org",
+  "DOMAIN,files.pythonhosted.org"
+]
+```
+
+只接受 `DOMAIN`、`DOMAIN-SUFFIX`、`DOMAIN-REGEX`，表达式里不能有逗号；覆盖 Claude 或范围过宽时停止生成。这些站点看到的是会变的机场 IP，需要登录或对 IP 敏感的站点不要放进来。
 
 ## 3. 先验证分流
 
