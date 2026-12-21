@@ -264,6 +264,10 @@ function applyOverlay(input, options, ruleData) {
       fail("approved LAN rules must be explicit DIRECT domain, private GEOIP, IP or provider rules");
     if (rule.startsWith("RULE-SET,") && !config["rule-providers"][rule.split(",")[1]]) fail("approved LAN provider is missing");
     if (/^IP-CIDR6?,/.test(rule) && !rule.endsWith(",no-resolve")) fail("approved LAN IP rules must include no-resolve");
+    // These rules come first, so they must not reach a protected domain.
+    const [kind, value] = rule.toLowerCase().split(",");
+    if (/^domain/.test(kind) && protectedDomains.some(domain => under(value, domain) || (kind === "domain-suffix" && under(domain, value))))
+      fail("approved LAN rules must not cover a protected service");
   }
   const flow = ["RULE-SET," + ids.private + ",DIRECT", "RULE-SET," + ids.lan + ",DIRECT,no-resolve", ...approvedRules];
   const domainOverseas = ["RULE-SET," + ids.claude, "RULE-SET," + ids.exceptions];

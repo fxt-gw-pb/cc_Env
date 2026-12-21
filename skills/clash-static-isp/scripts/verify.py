@@ -399,6 +399,12 @@ def current_first_hop(proxies, name):
     return name
 
 
+def protected_domains():
+    """The Claude/Anthropic domains, read from overlay.js so that there is one list."""
+    text = (Path(__file__).resolve().parent.parent / "assets/overlay.js").read_text()
+    return json.loads("[" + re.search(r"const protectedDomains = \[(.*?)\];", text, re.S).group(1) + "]")
+
+
 def audit_config(config, names):
     groups = {g["name"]: g for g in config.get("proxy-groups", [])}
     proxies = {p["name"]: p for p in config.get("proxies", [])}
@@ -438,8 +444,11 @@ def audit_config(config, names):
     provider = config.get("rule-providers", {})
     auto_direct = "AND,((RULE-SET,clash-static-isp-auto-cn),(NOT,((RULE-SET,clash-static-isp-auto-non-cn)))),DIRECT"
     upstream_only = "AND,((NETWORK,tcp),(RULE-SET,clash-static-isp-upstream-only))," + upstream
-    # Claude must be decided before any list that could send it elsewhere.
-    claude_pos = [i for i, r in enumerate(rules) if r in ("RULE-SET,clash-static-isp-claude," + exit_group, "DOMAIN-SUFFIX,claude.ai," + exit_group)]
+    # Claude must be decided before any list that could send it elsewhere. A
+    # config from before this rule existed protects claude.ai only: regenerate it.
+    protected = {"+." + domain for domain in protected_domains()}
+    claude_pos = [i for i, r in enumerate(rules) if r == "RULE-SET,clash-static-isp-claude," + exit_group]
+    checks.append(check("claude_domains_covered", protected <= set(provider.get("clash-static-isp-claude", {}).get("payload", []))))
     list_pos = [i for i, r in enumerate(rules) if r in ("RULE-SET,clash-static-isp-domestic,DIRECT", auto_direct, upstream_only)]
     checks.append(check("claude_before_other_lists", bool(claude_pos) and (not list_pos or min(claude_pos) < min(list_pos))))
     if auto_direct in rules:
@@ -469,8 +478,8 @@ def audit_config(config, names):
     direct_keys = {key for key, values in policy.items()
                    if any("#DIRECT" in str(v) for v in (values if isinstance(values, list) else [values]))}
     checks.append(check("dns_direct_policy_scoped", direct_keys <= safe_direct_keys))
-    checks.append(check("claude_dns_uses_exit", any(key in policy and all("#" + exit_group in v for v in policy[key])
-                                                    for key in ("+.claude.ai", "claude.ai"))))
+    checks.append(check("claude_dns_uses_exit", all(policy.get(key) and all("#" + exit_group in v for v in policy[key])
+                                                    for key in protected)))
     caps = config.get("x-clash-static-isp", {}).get("verified_capabilities", {})
     if chain and not caps.get("udp", False):
         checks.append(check("static_udp_disabled", proxies.get(static_name, {}).get("udp", False) is False))

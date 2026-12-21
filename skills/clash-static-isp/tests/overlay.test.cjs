@@ -417,6 +417,8 @@ test('Claude domains stay on the static exit whatever the lists say', () => {
     assert.equal(route(config, {network: 'tcp', host, ip: '203.0.113.8'}), EXIT, host);
     assert.equal(route(config, {network: 'udp', host, ip: '203.0.113.8'}, false), 'REJECT', host);
   }
+  for (const rule of ['DOMAIN-SUFFIX,anthropic.com,DIRECT', 'DOMAIN,API.Anthropic.com,DIRECT', 'DOMAIN-SUFFIX,com,DIRECT'])
+    assert.throws(() => applyOverlay(source(), options({approved_lan_rules: [rule]}), RULES), /approved LAN rules must not cover/, rule);
   for (const key of ['+.anthropic.com', '+.claude.com', '+.claude.ai'])
     assert.ok(config.dns['nameserver-policy'][key].every(x => x.endsWith('#' + EXIT)), key);
 });
