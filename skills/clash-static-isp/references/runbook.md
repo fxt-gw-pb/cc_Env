@@ -82,12 +82,12 @@ python3 "$SKILL_DIR/scripts/rules.py" fetch --cache "$RUN_DIR/rule-cache" --lock
 | `timeout` | 5000 毫秒 | 单次探测超时 |
 | `max_failed_times` | 2 | 连续拨号失败几次立即重测 |
 | `tolerance` | 300 毫秒 | 别的节点快出这么多才换；太小会频繁换节点 |
-| `max_rate` | 1 | 节点名里写的流量倍率超过它就不进候选；剩下不足 5 个时不按倍率筛 |
-| `exclude_nodes` | `[]` | 完整节点名；不进自动候选，但节点定义保留，逐节点测试仍会测 |
+| `max_rate` | 1 | 节点名里写的流量倍率超过它就不进自动候选，只能手选；剩下不足 5 个时不按倍率筛 |
+| `exclude_nodes` | `[]` | 完整节点名；不进自动候选，仍可手选，逐节点测试仍会测 |
 
 **探测地址要选离静态出口近的单一地区主机。** 默认值适合出口在美国西部的情况；出口在别处时换成对应 AWS 地区，如 `ec2.us-east-1`、`ec2.ap-northeast-1`。不要用 `gstatic` 这类全球就近接入的地址：它只测到离节点最近的机房。一次实测（20 个左右节点）中，它与经静态出口访问 Claude 的往返时间几乎无关（秩相关约 0.1，美国西部主机约 0.9），还把一个 60 次里 57 次连不上 Claude 的节点排在最快。核心用 HEAD 请求探测，换地址前先用 `curl -I` 经节点确认返回预期状态；只应答 GET 的地址会让全部节点被判失效。
 
-流量／到期／官网等提示类节点和指向本机的占位节点自动排除。名称含美国、日本的节点排在候选前面，探测地址本身故障时核心会用第一个。组名可用 `group_names.auto` 改，默认 `UPSTREAM-AUTO`。
+流量／到期／官网等提示类节点和指向本机的占位节点自动排除，也不列在手选列表里。名称含美国、日本的节点排在前面，探测地址本身故障时核心会用自动组的第一个。可见组完整列表每 300 秒探测一次，超过 60 个节点时每 1800 秒，因为候选外的高倍率节点探测也按倍率计流量；自动候选仍按 `interval` 探测。另有一个隐藏组每 15 秒只复查自动组，让可见组在换好节点后尽快回到自动。组名可用 `group_names.auto`、`group_names.watch` 改，默认 `UPSTREAM-AUTO`、`UPSTREAM-WATCH`。
 
 另有两个可选项，与 `preferred_node` 同级：
 
@@ -124,7 +124,7 @@ python3 "$SKILL_DIR/scripts/verge.py" stage --root "$CLASH_DIR" --plan "$RUN_DIR
 python3 "$SKILL_DIR/scripts/verge.py" apply --stage "$RUN_DIR/stage-split" --backup "$RUN_DIR/before-split" --apply
 ```
 
-应用前需通过UI退出Clash；脚本会检查未退出就拒绝。退出期间 TUN 关闭，海外流量会直连：先提醒用户停掉不能直连的应用。重开后激活每份订阅，核对规则模式、TUN、生成DNS、上游组类型（自动选节点为 URLTest 且唯一成员是自动组，否则 Selector）和当前选择；系统代理可以在最终阶段关，也可在确认TUN健康后提前关。先验证国内DIRECT、Claude走首跳、首跳失败不直连。
+应用前需通过UI退出Clash；脚本会检查未退出就拒绝。退出期间 TUN 关闭，海外流量会直连：先提醒用户停掉不能直连的应用。重开后激活每份订阅，核对规则模式、TUN、生成DNS、上游组类型（自动选节点为 Fallback 且第一项是自动组，否则 Selector）和当前选择；系统代理可以在最终阶段关，也可在确认TUN健康后提前关。先验证国内DIRECT、Claude走首跳、首跳失败不直连。
 
 若当前机器已经完整链式配置，先审计原分流阶段，不要拆掉静态链来“重演”历史。`process-history.md` 说明历史顺序，Skill必须满足最终目标而不是强迫不必要的网络中断。
 

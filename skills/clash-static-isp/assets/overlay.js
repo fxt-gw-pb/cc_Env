@@ -34,10 +34,11 @@ function applyOverlay(input, options, ruleData) {
   // Automatic selection needs the fixed static exit: in the split stage another
   // node would also mean another visible exit IP, so that stage stays manual.
   const autoName = opts.stage === "static-chain" ? token(opts.group_names?.auto || "UPSTREAM-AUTO", "auto group") : null;
-  if (opts.stage === "static-chain" && new Set([upstream, terminal, staticName, autoName]).size !== 4) fail("generated names collide");
+  const watchName = opts.stage === "static-chain" ? token(opts.group_names?.watch || "UPSTREAM-WATCH", "watch group") : null;
+  if (opts.stage === "static-chain" && new Set([upstream, terminal, staticName, autoName, watchName]).size !== 5) fail("generated names collide");
   const builtins = new Set(["DIRECT", "REJECT", "REJECT-DROP", "COMPATIBLE", "PASS", "GLOBAL"]);
   const nonProxy = new Set(["direct", "reject", "reject-drop", "compatible", "dns", "pass"]);
-  for (const name of [upstream, terminal, staticName, autoName].filter(Boolean)) if (builtins.has(name)) fail("generated name is reserved");
+  for (const name of [upstream, terminal, staticName, autoName, watchName].filter(Boolean)) if (builtins.has(name)) fail("generated name is reserved");
   const originalProxies = (config.proxies || []).filter(p => !(old?.static_proxy_name && p.name === old.static_proxy_name));
   const proxyByName = new Map();
   for (const proxy of originalProxies) {
@@ -48,7 +49,7 @@ function applyOverlay(input, options, ruleData) {
   const names = realNodes.map(p => p.name);
   const ownedGroups = new Set(old?.owned_groups || []);
   const sourceGroups = new Map((config["proxy-groups"] || []).filter(g => !ownedGroups.has(g.name)).map(g => [g.name, g]));
-  for (const name of [upstream, terminal, staticName, autoName].filter(Boolean))
+  for (const name of [upstream, terminal, staticName, autoName, watchName].filter(Boolean))
     if (proxyByName.has(name) || sourceGroups.has(name)) fail("generated name collides with existing definition: " + name);
 
   const providers = copy(config["proxy-providers"] || {});
@@ -76,7 +77,7 @@ function applyOverlay(input, options, ruleData) {
   if (providerNames.length && !names.length && !providerHasBootstrap) fail("BOOTSTRAP_BLOCKED: provider-only chain needs an inline provider or verified readable cache");
   if (validPreferred && !names.includes(preferred) && !bootstrappedProviderNodes.has(preferred))
     fail("BOOTSTRAP_BLOCKED: selected provider node has no verified bootstrap cache");
-  if ([staticName, upstream, terminal, autoName].some(name => providerNodeNames.has(name))) fail("provider snapshot collides with generated names");
+  if ([staticName, upstream, terminal, autoName, watchName].some(name => providerNodeNames.has(name))) fail("provider snapshot collides with generated names");
 
   // Keep only reachable dependency groups. Unknown or fail-open dependency graphs stop rendering.
   const visiting = new Set(), visited = new Set(), neededGroups = new Map();
@@ -106,8 +107,8 @@ function applyOverlay(input, options, ruleData) {
 
   // Automatic first-hop selection: stay on the current node while it works and
   // move to another original node of the same subscription when it fails; never
-  // to DIRECT. A fallback group is unsuitable: it always returns to the first
-  // listed node after one successful probe, so an unstable first node flaps.
+  // to DIRECT. A fallback group over the nodes is unsuitable: it always returns to
+  // the first listed node after one successful probe, so an unstable one flaps.
   const failoverOption = opts.upstream_failover === undefined || opts.upstream_failover === null || opts.upstream_failover === true
     ? {} : opts.upstream_failover;
   if (failoverOption !== false && (typeof failoverOption !== "object" || Array.isArray(failoverOption)))
@@ -116,7 +117,7 @@ function applyOverlay(input, options, ruleData) {
     fail("invalid upstream_failover enabled");
   // Subscription notices published as nodes: quota, expiry, website, contact.
   const noticePattern = "剩余流量|流量已用尽|套餐到期|过期时间|距离下次重置|天后重置|防失联|更新订阅|Telegram|群组|Website:|Balance:|官网[:：]|https?://|^\\d{4}-\\d{2}-\\d{2} ";
-  let failover = null, pool = [];
+  let failover = null, pool = [], listed = [];
   if (failoverOption !== false && failoverOption.enabled !== false) {
     for (const key of Object.keys(failoverOption))
       if (!["enabled", "url", "expected_status", "interval", "timeout", "max_failed_times", "tolerance", "max_rate", "exclude_nodes"].includes(key))
@@ -148,7 +149,7 @@ function applyOverlay(input, options, ruleData) {
     if (!Array.isArray(excluded) || excluded.some(n => typeof n !== "string" || !n)) fail("invalid upstream_failover exclude_nodes");
     const settings = {url, expected_status: expected, timeout: bounded("timeout", 1000, 30000, 5000),
       max_failed_times: bounded("max_failed_times", 1, 20, 2), tolerance: bounded("tolerance", 50, 10000, 300),
-      max_rate: maxRate, exclude_nodes: [...excluded], auto_group: autoName};
+      max_rate: maxRate, exclude_nodes: [...excluded], auto_group: autoName, watch_group: watchName};
     const requestedInterval = failoverOption.interval === undefined ? null : bounded("interval", 30, 86400, 30);
     if (opts.stage === "static-chain") {
       const notice = new RegExp(noticePattern, "i"), skipped = new Set(excluded);
@@ -158,12 +159,14 @@ function applyOverlay(input, options, ruleData) {
         const m = n.match(/[丨|(（\[\s](\d+(?:\.\d+)?)\s*[x×倍]/i) || n.match(/\[(\d+(?:\.\d+)?)\]\s*$/);
         return m ? Number(m[1]) : 1;
       };
-      const usable = realNodes.filter(p => !notice.test(p.name) && !placeholder(p) && !skipped.has(p.name)).map(p => p.name);
+      const dialable = realNodes.filter(p => !notice.test(p.name) && !placeholder(p)).map(p => p.name);
+      const usable = dialable.filter(n => !skipped.has(n));
       const cheap = usable.filter(n => rate(n) <= maxRate);
       // If the probe target itself is down, the core falls back to the first
       // member: list the regions that usually reach a US exit best first.
       const nearUS = n => ["美国", "日本", "🇺🇸", "🇯🇵"].some(k => n.includes(k)) ? 0 : 1;
       pool = [...(cheap.length >= 5 ? cheap : usable)].sort((a, b) => nearUS(a) - nearUS(b));
+      listed = [...pool, ...dialable.filter(n => !pool.includes(n))];
       // Each probe tests every candidate node: probe large pools less often.
       const nodeCount = new Set([...pool, ...providerNodeNames]).size;
       settings.interval = requestedInterval ?? (nodeCount > 60 ? 60 : 30);
@@ -173,19 +176,28 @@ function applyOverlay(input, options, ruleData) {
   const probe = failover ? {url: failover.url, "expected-status": failover.expected_status, interval: failover.interval,
     timeout: failover.timeout, lazy: false} : null;
   const choices = validPreferred && names.includes(preferred) ? [preferred, ...names.filter(n => n !== preferred)] : ["REJECT", ...names];
-  // The visible group has one member on purpose. A url-test group returns to a
-  // manually chosen node whenever that node recovers, and Clash Verge re-applies
-  // every remembered choice on activation; with one member there is none to pin.
+  // The visible group offers the automatic group first, then every dialable node
+  // for a manual pick. Here fallback is right: its first member is the sticky
+  // automatic group, and a manual pick is dropped once that node fails, so it
+  // neither strands traffic on a dead node nor pulls it back on recovery.
+  // Nodes outside the pool are probed rarely: they may cost a traffic multiple.
+  const listedCount = new Set([...listed, ...providerNodeNames]).size;
   const upstreamGroup = failover
-    ? {name: upstream, type: "url-test", proxies: [autoName], "empty-fallback": "REJECT", ...probe}
+    ? {name: upstream, type: "fallback", proxies: [autoName, ...listed], "empty-fallback": "REJECT", ...probe,
+       interval: Math.max(failover.interval, listedCount > 60 ? 1800 : 300), "max-failed-times": failover.max_failed_times}
     : {name: upstream, type: "select", proxies: choices, "empty-fallback": "REJECT",
        "default-selected": validPreferred ? preferred : "REJECT", interval: 0, lazy: true};
   const autoGroup = failover
     ? {name: autoName, type: "url-test", hidden: true, proxies: pool, "empty-fallback": "REJECT", ...probe,
        tolerance: failover.tolerance, "max-failed-times": failover.max_failed_times} : null;
-  if (providerNames.length) (autoGroup || upstreamGroup).use = providerNames;
+  // Rechecks only the automatic group, so the visible group returns to it soon
+  // after it has moved to a working node instead of staying on a listed one.
+  const watchGroup = failover
+    ? {name: watchName, type: "url-test", hidden: true, proxies: [autoName], "empty-fallback": "REJECT", ...probe, interval: 15} : null;
+  if (providerNames.length) for (const g of [upstreamGroup, autoGroup].filter(Boolean)) g.use = providerNames;
   if (autoGroup && providerNames.length) {
     const literal = value => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    upstreamGroup["exclude-filter"] = "(?i)" + noticePattern;
     autoGroup["exclude-filter"] = "(?i)" + [noticePattern, ...failover.exclude_nodes.map(n => "^" + literal(n) + "$")].join("|");
   }
   // Provider nodes in the automatic group need the same probes as listed nodes.
@@ -210,7 +222,7 @@ function applyOverlay(input, options, ruleData) {
     config["proxy-groups"].push({name: terminal, type: "select", proxies: [staticName],
       "default-selected": staticName, "empty-fallback": "REJECT", "disable-udp": !udp, interval: 0, lazy: true});
   }
-  if (autoGroup) config["proxy-groups"].push(autoGroup);
+  if (autoGroup) config["proxy-groups"].push(autoGroup, watchGroup);
   if (providerNames.length) config["proxy-providers"] = providers;
 
   const rp = "clash-static-isp-";
@@ -353,7 +365,7 @@ function applyOverlay(input, options, ruleData) {
   config.profile = {...(config.profile || {}), "store-selected": true, "store-fake-ip": true};
   config["x-clash-static-isp"] = {schema_version: 1, stage: opts.stage, upstream_group: upstream,
     exit_group: terminal, static_proxy_name: staticName, preferred_node: validPreferred ? preferred : null,
-    upstream_failover: failover, owned_groups: [...new Set([upstream, terminal, ...(failover ? [autoName] : [])])], rule_providers: ids,
+    upstream_failover: failover, owned_groups: [...new Set([upstream, terminal, ...(failover ? [autoName, watchName] : [])])], rule_providers: ids,
     approved_lan_rules: copy(approvedRules), auto_lists: autoLists, upstream_only_rules: useUpstreamOnly ? copy(upstreamOnly) : [],
     approved_lan_dns_keys: Object.keys(opts.approved_lan_dns_policy || {}),
     verified_capabilities: {udp, literal_ipv6: literal6}};

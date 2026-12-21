@@ -340,11 +340,11 @@ def rule_sequence_matches(rules, actual_rules):
 
 
 def automatic_group(config, upstream):
-    """The hidden group that really picks nodes behind a one-member upstream, or None."""
+    """The hidden group that picks nodes by default: first member of the visible one, or None."""
     groups = {g["name"]: g for g in config.get("proxy-groups", [])}
     group = groups.get(upstream, {})
     members = group.get("proxies") or []
-    if group.get("type") != "url-test" or len(members) != 1 or group.get("use"):
+    if group.get("type") != "fallback" or not members:
         return None
     return groups.get(members[0])
 
@@ -358,13 +358,18 @@ def upstream_policy_ok(config, upstream, failover):
     auto = automatic_group(config, upstream)
     if auto is None or not isinstance(failover, dict) or auto["name"] != failover.get("auto_group"):
         return False
-    members = auto.get("proxies") or []
+    members, listed = auto.get("proxies") or [], group["proxies"][1:]
+    watch = groups.get(failover.get("watch_group"), {})
     probes = all(isinstance(g.get("url"), str) and g["url"].startswith(("https://", "http://")) and g["url"] == failover.get("url")
                  and all(type(g.get(key)) is int and g[key] > 0 for key in ("interval", "timeout"))
-                 and g.get("lazy") is False for g in (group, auto))
+                 and g.get("lazy") is False for g in (group, auto, watch))
     # Tolerance is what keeps the current node; without it every probe round can
     # move to a marginally faster node. REJECT or a nested group must not be a candidate.
-    return (probes and auto.get("type") == "url-test" and auto.get("hidden") is True and bool(members or auto.get("use"))
+    # The automatic group must come first in the visible group: that is its default,
+    # and where it returns when a manual pick fails. The watch group only rechecks it.
+    return (probes and set(members) <= set(listed) and not set(listed) & ({"REJECT", "REJECT-DROP"} | set(groups))
+            and watch.get("type") == "url-test" and watch.get("hidden") is True and watch.get("proxies") == [auto["name"]]
+            and not watch.get("use") and watch["interval"] <= 60 and auto.get("type") == "url-test" and auto.get("hidden") is True and bool(members or auto.get("use"))
             and all(type(auto.get(key)) is int and auto[key] > 0 for key in ("tolerance", "max-failed-times"))
             and not set(members) & ({"REJECT", "REJECT-DROP"} | set(groups)))
 
@@ -386,7 +391,8 @@ def pin_upstream(config, upstream):
              "empty-fallback": "REJECT", "interval": 0, "lazy": True}
     if auto.get("use"):
         group["use"] = auto["use"]
-    config["proxy-groups"] = [group if g["name"] == upstream else g for g in config["proxy-groups"] if g["name"] != auto["name"]]
+    helpers = {auto["name"]} | {g["name"] for g in config["proxy-groups"] if g["name"] != upstream and g.get("proxies") == [auto["name"]]}
+    config["proxy-groups"] = [group if g["name"] == upstream else g for g in config["proxy-groups"] if g["name"] not in helpers]
     return True
 
 
@@ -506,12 +512,11 @@ def audit_live(client, config, names):
                   check("live_rule_sequence", rule_sequence_matches(config.get("rules", []), rules))]
         upstream_type = next((g.get("type") for g in config.get("proxy-groups", []) if g["name"] == names["upstream_group"]), None)
         checks.append(check("live_upstream_type", proxies.get(names["upstream_group"], {}).get("type", "").lower()
-                            == {"select": "selector", "url-test": "urltest"}.get(upstream_type or "")))
+                            == {"select": "selector", "fallback": "fallback"}.get(upstream_type or "")))
         auto = automatic_group(config, names["upstream_group"])
         if auto is not None:
             checks.append(check("live_automatic_group", proxies.get(auto["name"], {}).get("type", "").lower() == "urltest"
-                                and not proxies.get(names["upstream_group"], {}).get("use")
-                                and proxies.get(names["upstream_group"], {}).get("all") == [auto["name"]]))
+                                and proxies.get(names["upstream_group"], {}).get("all", [])[:1] == [auto["name"]]))
         if names["stage"] == "static-chain":
             static = proxies.get(names["static_proxy_name"], {})
             checks += [check("live_static_dialer", static.get("dialer-proxy") == names["upstream_group"]),
@@ -678,9 +683,11 @@ def isolated_config(source, folder, interface, asset_base):
 
 
 def selected_nodes(client):
-    # Automatic groups choose for themselves; restoring a node there would pin it.
-    return {name: value["now"] for name, value in client.request("GET", "/proxies")["proxies"].items()
-            if value.get("type", "").lower() == "selector" and value.get("now")}
+    # Automatic groups choose for themselves: restoring their current node would
+    # pin it. A fallback group reports a deliberate manual pick as "fixed".
+    field = {"selector": "now", "fallback": "fixed"}
+    chosen = {name: value.get(field.get(value.get("type", "").lower())) for name, value in client.request("GET", "/proxies")["proxies"].items()}
+    return {name: node for name, node in chosen.items() if node}
 
 
 def select_nodes(client, selections):
@@ -749,13 +756,13 @@ def close_test_connections(client, result):
             client.request("DELETE", "/connections/" + quote(connection["id"], safe=""))
 
 
-def fault_targets(stage, node, auto_group, raw_nodes):
+def fault_targets(stage, node, visible_group, raw_nodes):
     """Proxies to fail for one injected fault. With automatic selection a single
     failed first hop would just switch nodes, leaving the fail-closed path
-    untested, so every materialized candidate first hop must fail."""
+    untested, so every materialized node listed in the visible group must fail."""
     targets = {node}
-    if stage == "first-hop" and auto_group:
-        targets |= set(auto_group.get("proxies", [])) & set(raw_nodes)
+    if stage == "first-hop" and visible_group:
+        targets |= set(visible_group.get("proxies", [])) & set(raw_nodes)
     return targets
 
 
@@ -839,6 +846,7 @@ def live_fault_check(args, source, names, client):
         result.update({"status": "not-tested", "reason": "Live fault injection requires materialized proxies in the actual snapshot; do not rewrite a provider node just for this test"})
         return result
     auto_group = automatic_group(source, names["upstream_group"])
+    visible_group = next(g for g in source["proxy-groups"] if g["name"] == names["upstream_group"]) if auto_group else None
     if auto_group and auto_group.get("use"):
         result.update({"status": "not-tested", "reason": "Automatic selection could reach provider nodes that cannot be faulted in the snapshot; use isolated-fault"})
         return result
@@ -879,7 +887,7 @@ def live_fault_check(args, source, names, client):
             if live_preflight(client, source, names)["status"] != "passed":
                 raise RuntimeError("Runtime changed since the healthy snapshot")
             fault = copy.deepcopy(source)
-            targets = fault_targets(stage, node, auto_group, raw_nodes)
+            targets = fault_targets(stage, node, visible_group, raw_nodes)
             for proxy in fault["proxies"]:
                 if proxy["name"] in targets:
                     proxy["dialer-proxy"] = "REJECT"
